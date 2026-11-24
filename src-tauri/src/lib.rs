@@ -6,8 +6,13 @@ mod db;
 mod error;
 mod models;
 mod paths;
+mod spotify;
 
-use commands::{get_library_overview, get_settings, set_library_root, set_setting};
+use commands::{
+    disconnect_spotify, get_library_overview, get_playlist_detail, get_settings,
+    import_spotify_playlist, preview_spotify_playlist, set_library_root, set_setting,
+    spotify_auth_url, spotify_login, spotify_status,
+};
 use db::Database;
 use error::KyokuError;
 
@@ -29,9 +34,16 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_library_overview,
+            get_playlist_detail,
             get_settings,
+            import_spotify_playlist,
+            preview_spotify_playlist,
             set_library_root,
             set_setting,
+            spotify_auth_url,
+            spotify_login,
+            spotify_status,
+            disconnect_spotify,
         ])
         .run(tauri::generate_context!())
         .expect("error while running kyoku");

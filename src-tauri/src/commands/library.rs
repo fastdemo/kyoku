@@ -57,3 +57,62 @@ pub fn get_library_overview(state: State<AppState>) -> KyokuResult<LibraryOvervi
         playlists,
     })
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackItem {
+    pub id: String,
+    pub spotify_id: Option<String>,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: Option<String>,
+    pub duration_ms: Option<u32>,
+    pub track_number: Option<u32>,
+    pub job_status: String,
+    pub removed_upstream: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistDetail {
+    pub id: String,
+    pub spotify_id: Option<String>,
+    pub name: String,
+    pub dir_name: String,
+    pub cover_path: Option<String>,
+    pub tracks: Vec<TrackItem>,
+}
+
+#[tauri::command]
+pub fn get_playlist_detail(
+    state: State<AppState>,
+    playlist_id: String,
+) -> KyokuResult<Option<PlaylistDetail>> {
+    let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+    let Some(row) = db.find_playlist(&playlist_id)? else {
+        return Ok(None);
+    };
+    let tracks = db
+        .list_tracks(&playlist_id)?
+        .into_iter()
+        .map(|t| TrackItem {
+            id: t.id,
+            spotify_id: t.spotify_id,
+            title: t.title,
+            artists: t.artists,
+            album: t.album,
+            duration_ms: t.duration_ms,
+            track_number: t.track_number,
+            job_status: t.job_status,
+            removed_upstream: t.removed_upstream,
+        })
+        .collect();
+    Ok(Some(PlaylistDetail {
+        id: row.id,
+        spotify_id: row.spotify_id,
+        name: row.name,
+        dir_name: row.dir_name,
+        cover_path: row.cover_path,
+        tracks,
+    }))
+}

@@ -28,6 +28,51 @@ export interface AppSettings {
   appleMusicPlaylistPrefix: string
 }
 
+export interface SpotifyStatus {
+  connected: boolean
+  displayName: string | null
+}
+
+export interface TrackItem {
+  id: string
+  spotifyId: string | null
+  title: string
+  artists: string[]
+  album: string | null
+  durationMs: number | null
+  trackNumber: number | null
+  jobStatus: string
+  removedUpstream: boolean
+}
+
+export interface PlaylistDetail {
+  id: string
+  spotifyId: string | null
+  name: string
+  dirName: string
+  coverPath: string | null
+  tracks: TrackItem[]
+}
+
+export interface PreviewResult {
+  spotifyId: string
+  name: string
+  trackCount: number
+  dirName: string
+  alreadyImported: boolean
+  existingName: string | null
+  coverUrl?: string | null
+}
+
+export interface ImportResult {
+  playlistId: string
+  dirName: string
+  added: number
+  reactivated: number
+  removed: number
+  total: number
+}
+
 type Tab = 'library' | 'sync' | 'settings'
 
 interface KyokuState {
@@ -36,23 +81,44 @@ interface KyokuState {
   tab: Tab
   overview: LibraryOverview | null
   settings: AppSettings | null
+  spotify: SpotifyStatus | null
   error: string | null
   boot: () => Promise<void>
   setTab: (tab: Tab) => void
   toggleTheme: () => void
   refresh: () => Promise<void>
   chooseRoot: (path: string) => Promise<void>
+  connectSpotify: () => Promise<void>
+  disconnectSpotify: () => Promise<void>
+  previewPlaylist: (input: string) => Promise<PreviewResult>
+  importPlaylist: (input: string, dirName?: string) => Promise<ImportResult>
+  playlistDetail: (playlistId: string) => Promise<PlaylistDetail | null>
+}
+
+function friendlyError(err: unknown): string {
+  const raw = String(err)
+  const match = raw.match(/"([^"]+)"/)
+  const msg = match ? match[1] : raw
+  if (/SpotifyNotConfigured/i.test(msg)) {
+    return 'Spotify client ID is not configured in this build.'
+  }
+  return msg.replace(/^Command .*? failed: /, '').replace(/^Error: /, '')
 }
 
 async function loadAll(): Promise<{
   overview: LibraryOverview
   settings: AppSettings
+  spotify: SpotifyStatus
 }> {
-  const [overview, settings] = await Promise.all([
+  const [overview, settings, spotify] = await Promise.all([
     invoke<LibraryOverview>('get_library_overview'),
     invoke<AppSettings>('get_settings'),
+    invoke<SpotifyStatus>('spotify_status').catch(() => ({
+      connected: false,
+      displayName: null,
+    })),
   ])
-  return { overview, settings }
+  return { overview, settings, spotify }
 }
 
 export const useKyoku = create<KyokuState>()((set, get) => ({
@@ -65,14 +131,15 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
   tab: 'library',
   overview: null,
   settings: null,
+  spotify: null,
   error: null,
 
   boot: async () => {
     try {
-      const { overview, settings } = await loadAll()
-      set({ overview, settings, booted: true, error: null })
+      const { overview, settings, spotify } = await loadAll()
+      set({ overview, settings, spotify, booted: true, error: null })
     } catch (err) {
-      set({ booted: true, error: String(err) })
+      set({ booted: true, error: friendlyError(err) })
     }
   },
 
@@ -91,17 +158,75 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
 
   refresh: async () => {
     try {
-      const { overview, settings } = await loadAll()
-      set({ overview, settings, error: null })
+      const { overview, settings, spotify } = await loadAll()
+      set({ overview, settings, spotify, error: null })
     } catch (err) {
-      set({ error: String(err) })
+      set({ error: friendlyError(err) })
     }
   },
 
   chooseRoot: async (path) => {
-    const settings = await invoke<AppSettings>('set_library_root', { path })
-    const overview = await invoke<LibraryOverview>('get_library_overview')
-    set({ settings, overview, error: null })
+    try {
+      const settings = await invoke<AppSettings>('set_library_root', { path })
+      const overview = await invoke<LibraryOverview>('get_library_overview')
+      set({ settings, overview, error: null })
+    } catch (err) {
+      set({ error: friendlyError(err) })
+    }
+  },
+
+  connectSpotify: async () => {
+    try {
+      const status = await invoke<SpotifyStatus>('spotify_login')
+      set({ spotify: status, error: null })
+      await get().refresh()
+    } catch (err) {
+      set({ error: friendlyError(err) })
+    }
+  },
+
+  disconnectSpotify: async () => {
+    try {
+      const status = await invoke<SpotifyStatus>('disconnect_spotify')
+      set({ spotify: status, error: null })
+    } catch (err) {
+      set({ error: friendlyError(err) })
+    }
+  },
+
+  previewPlaylist: async (input) => {
+    try {
+      return await invoke<PreviewResult>('preview_spotify_playlist', { input })
+    } catch (err) {
+      const message = friendlyError(err)
+      set({ error: message })
+      throw new Error(message)
+    }
+  },
+
+  importPlaylist: async (input, dirName) => {
+    try {
+      const result = await invoke<ImportResult>('import_spotify_playlist', {
+        input,
+        dirName: dirName ?? null,
+      })
+      await get().refresh()
+      return result
+    } catch (err) {
+      const message = friendlyError(err)
+      set({ error: message })
+      throw new Error(message)
+    }
+  },
+
+  playlistDetail: async (playlistId) => {
+    try {
+      return await invoke<PlaylistDetail | null>('get_playlist_detail', { playlistId })
+    } catch (err) {
+      const message = friendlyError(err)
+      set({ error: message })
+      throw new Error(message)
+    }
   },
 }))
 

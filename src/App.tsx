@@ -14,6 +14,7 @@ export default function App() {
   const setTab = useKyoku((s) => s.setTab)
   const theme = useKyokuState((s) => s.theme)
   const overview = useKyoku((s) => s.overview)
+  const spotify = useKyoku((s) => s.spotify)
 
   useEffect(() => {
     applyStoredTheme(theme)
@@ -34,7 +35,7 @@ export default function App() {
     )
   }
 
-  const needsOnboarding = !overview?.root
+  const needsOnboarding = !overview?.root || !spotify?.connected
 
   return (
     <div className="flex h-full flex-col">

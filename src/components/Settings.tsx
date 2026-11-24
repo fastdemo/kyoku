@@ -1,3 +1,5 @@
+import { Loader2, LogOut, Music2 } from 'lucide-react'
+import { useState } from 'react'
 import { useKyoku } from '../store'
 import { displayStyle } from '../theme'
 
@@ -20,6 +22,29 @@ function Row({ label, value }: { label: string; value: string }) {
 
 export function Settings() {
   const settings = useKyoku((s) => s.settings)
+  const spotify = useKyoku((s) => s.spotify)
+  const connectSpotify = useKyoku((s) => s.connectSpotify)
+  const disconnectSpotify = useKyoku((s) => s.disconnectSpotify)
+  const error = useKyoku((s) => s.error)
+  const [busy, setBusy] = useState(false)
+
+  async function connect() {
+    setBusy(true)
+    try {
+      await connectSpotify()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function disconnect() {
+    setBusy(true)
+    try {
+      await disconnectSpotify()
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
     <div className="mx-auto w-full max-w-3xl px-6 pt-10 pb-28">
@@ -28,7 +53,77 @@ export function Settings() {
         Powerful when you want it, quiet when you don't.
       </p>
 
-      <div className="mt-8 flex flex-col gap-3">
+      <div
+        className="mt-8 flex items-center justify-between gap-4 rounded-2xl border px-5 py-4"
+        style={{
+          background: 'var(--kyoku-raised)',
+          borderColor: spotify?.connected
+            ? 'color-mix(in srgb, var(--kyoku-accent) 40%, transparent)'
+            : 'color-mix(in srgb, var(--kyoku-ink) 10%, transparent)',
+        }}
+      >
+        <div className="flex items-center gap-3">
+          <span
+            className="grid h-10 w-10 place-items-center rounded-xl"
+            style={{
+              background: spotify?.connected
+                ? 'var(--kyoku-accent)'
+                : 'var(--kyoku-accent-soft)',
+            }}
+          >
+            <Music2
+              size={18}
+              color={spotify?.connected ? '#fff' : 'var(--kyoku-accent)'}
+              strokeWidth={1.8}
+            />
+          </span>
+          <div>
+            <p className="text-sm font-semibold">
+              {spotify?.connected
+                ? spotify.displayName
+                  ? `Spotify · ${spotify.displayName}`
+                  : 'Spotify connected'
+                : 'Spotify not connected'}
+            </p>
+            <p className="text-xs" style={{ color: 'var(--kyoku-muted)' }}>
+              {spotify?.connected
+                ? 'Refresh token stored in your Mac keychain'
+                : 'Required for playlist import and auto-sync'}
+            </p>
+          </div>
+        </div>
+        {spotify?.connected ? (
+          <button
+            onClick={() => void disconnect()}
+            disabled={busy}
+            className="flex items-center gap-1.5 rounded-full border px-4 py-2 text-[13px] font-medium transition-transform duration-150 hover:scale-[1.02] active:scale-[0.98] disabled:opacity-60"
+            style={{
+              borderColor: 'color-mix(in srgb, var(--kyoku-ink) 14%, transparent)',
+              color: 'var(--kyoku-ink)',
+            }}
+          >
+            <LogOut size={14} strokeWidth={1.8} />
+            Disconnect
+          </button>
+        ) : (
+          <button
+            onClick={() => void connect()}
+            disabled={busy}
+            className="flex items-center gap-1.5 rounded-full px-4 py-2 text-[13px] font-semibold text-white transition-transform duration-150 hover:scale-[1.02] active:scale-[0.98] disabled:opacity-70"
+            style={{ background: 'var(--kyoku-accent)' }}
+          >
+            {busy && <Loader2 size={14} className="animate-spin" />}
+            {busy ? 'Waiting…' : 'Connect'}
+          </button>
+        )}
+      </div>
+      {error && (
+        <p className="mt-3 text-[13px]" style={{ color: 'var(--kyoku-accent)' }}>
+          {error}
+        </p>
+      )}
+
+      <div className="mt-6 flex flex-col gap-3">
         <Row label="Library folder" value={settings?.libraryRoot ?? '—'} />
         <Row label="Format" value={settings ? `${settings.format} · ${settings.bitrate}` : '—'} />
         <Row
