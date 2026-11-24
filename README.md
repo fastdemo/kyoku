@@ -1,95 +1,84 @@
-# Kyoku — Phase 1 Download Engine
+# Kyoku
 
-Native macOS SwiftUI music library + automated sync engine (in progress).
-Phase 0 established the foundation; Phase 1 implements the download engine:
-URL → source resolution → track discovery → download queue → filesystem
-organization → library indexing.
+The minimalist, on-device Spotify music manager for macOS. Paste a playlist link, Kyoku downloads it into its own folder, keeps it in sync, and plays it back — all on your computer.
 
-## Build
+**Platform:** macOS 13+ (Tauri v2 desktop app, Apple Silicon + Intel)
 
-```sh
-./scripts/build.sh
-# or
-xcodebuild -project Kyoku.xcodeproj -scheme Kyoku -configuration Debug build
+## Preview
+
+> Product screenshots and app icon land here (`img/`). Thumbnails will be provided separately.
+
+## Highlights
+
+* **Playlist folders** - Every Spotify playlist becomes one folder inside your Kyoku library. One playlist, one folder, your files forever.
+* **Max quality by default** - Downloads in FLAC, verified track-by-track against the Spotify original.
+* **Best-match verification** - Duration, ISRC, and title scoring per track. Anything doubtful is flagged, never silently swapped.
+* **Duplicates handled** - Same song across playlists is stored once and linked. Re-imports and re-syncs never double your library.
+* **Cover art backfill** - Missing artwork is recovered from Spotify, iTunes, and MusicBrainz before Kyoku falls back to a placeholder.
+* **Lyrics** - Synced lyrics via lrclib where available, saved as sidecars and embedded for Apple Music.
+* **Auto-sync** - New songs you add on Spotify download themselves in the background on your schedule.
+* **Apple Music export** - Push any Kyoku playlist to your local Music.app library with duplicate checks.
+* **Strong fallbacks** - Per-track retries, mirror rotation, and a quarantine inbox with one-click retry. One bad track never blocks a playlist.
+* **Local playback** - Spotify-feel player for everything you own, with synced-lyrics view.
+* **Quiet by design** - Centered layout, Bricolage Grotesque display type, one red accent, dark and light mode, subtle motion throughout.
+
+## Quick start
+
+```bash
+npm install
+npm run tauri dev     # local desktop app with hot reload
+npm run tauri build   # production .app / .dmg
 ```
 
-Requires Xcode 16+ (macOS 14 SDK). No third-party dependencies.
+No Spotify connection is needed to browse the app shell. Connecting Spotify (playlist import + auto-sync) uses your own Spotify Client ID.
 
-## Architecture
+## Tech
 
-```
-SwiftUI views (thin) → AppContainer (DI) → Core services → backends
-```
+* **Frontend** - React 19, TypeScript, Vite, Tailwind CSS v4
+* **Motion** - Motion (Framer Motion successor) for the pill nav, rows, player, and toasts
+* **Icons** - Lucide, exclusively
+* **State** - Zustand stores over Tauri commands, no heavy framework
+* **Shell** - Tauri v2 (Rust backend + native webview), custom protocol for local audio
+* **Data** - Spotify Web API (PKCE) for metadata, SQLite as source of truth, filesystem as cache
+* **Tools** - Bundled `spotdl`, `yt-dlp`, and `ffmpeg` sidecars, so users never install Python
 
-| Area | Location | Notes |
-|---|---|---|
-| App entry / DI / root nav | `Kyoku/App/` | `KyokuApp`, `AppContainer`, `RootView` |
-| Logging | `Kyoku/Core/Logging/` | `os_log` wrapper, `com.kyoku.app.*` |
-| Settings | `Kyoku/Core/Settings/` | `AppSettings` (UserDefaults) |
-| Database | `Kyoku/Core/Database/` | Serial-queue SQLite3, versioned migrations (`Schema.v1`) |
-| Models | `Kyoku/Core/Models/` | `Track`, `SyncJob`, `DownloadProfile` (minimal Phase 0 shapes) |
-| Library | `Kyoku/Core/Library/` | `LibraryStore` (DB-backed, observable) |
-| Player | `Kyoku/Core/Player/` | `PlayerService` (AVPlayer local files) |
-| Downloads | `Kyoku/Core/Downloads/` | `DownloadEngine` protocol (+`DownloadEngineError`), `ProcessRunner` (sole subprocess owner), `SpotDLEngine`, `DownloadQueue` (persistent serial worker) |
-| Filesystem | `Kyoku/Core/Filesystem/` | `MusicFolderAccess` (security-scoped bookmarks) |
-| Sync | `Kyoku/Core/Sync/` | `SyncScheduler` (interval/backoff math; BG strategy documented in-file) |
+## Development phases
 
-Rules: no shell commands in views; all subprocesses go through
-`ProcessRunner` (argv arrays, never shell strings); async work is
-cancellable; queue state persists in SQLite.
+**Completed**
 
-## Phase 1 pipeline (verified on dev machine, spotdl 4.5.2)
+* [x] Phase 1 - Foundation: Tauri + React shell, design tokens, pill nav, onboarding folder picker, SQLite schema, settings defaults
 
-```
-URL/search term
-  → `spotdl save QUERY --save-file - --preload` (JSON on stdout)
-  → [ResolvedSong] decoded, filtered, previewed in SourcesView
-  → DownloadQueue.enqueue (SQLite-backed, dedup by Spotify URL)
-  → serial worker → `spotdl download URL --output DIR --format …`
-  → file located in music folder → LibraryStore.importFile → indexed
-```
+**Up next**
 
-Key findings baked into the implementation:
+* [ ] Phase 2 - Spotify auth (PKCE) and playlist fetching
+* [ ] Phase 3 - Download engine: spotdl orchestration, verification scoring, quarantine
+* [ ] Phase 4 - Library UI and local playback with synced lyrics
+* [ ] Phase 5 - Enrichment: duplicates, cover art backfill, lrclib lyrics
+* [ ] Phase 6 - Auto-sync daemon and Sync Center
+* [ ] Phase 7 - Apple Music export with duplicate checks
+* [ ] Phase 8 - Settings (basic + advanced), dark/light polish, updater and signing
 
-- Spotify metadata goes through SpotipyFree scraping (not the official
-  API); `spotdl` needs no client ID/secret. Requires `spotapi≥1.2.8`
-  (1.2.7 returned `GenericError` for track lookups).
-- Discovery is slow (60s search + ~6min preload for one track on cold
-  runs: Spotify fetch + per-track YouTube matching). UI treats resolve
-  as long-running with progress + cancel; timeouts are 600s/1200s.
-- `--preload` resolves the candidate audio URL at discovery time.
-- `spotdl download` with `--audio youtube` hangs under bot-check
-  pressure; `youtube-music` matched and downloaded in ~6 min total.
-  No provider override is set — spotDL picks, matching stays intact.
-- `yt-dlp` direct YouTube playback needs
-  `--extractor-args youtube:player_client=android` (web/ios/tv clients
-  hit bot checks); relevant if Kyoku ever calls yt-dlp directly.
-- spotDL writes logs to stderr, `save` JSON to stdout; `ProcessRunner`
-  drains both pipes incrementally (64KB+ outputs would deadlock
-  capture-at-exit on large playlists).
+## Spotify setup
 
-## Sandbox
+Kyoku uses your own Spotify app credentials (free, 2 minutes). Full step-by-step arrives with Phase 2 — roughly:
 
-App-sandboxed (`Kyoku.entitlements`): user-selected read/write, app-scope
-bookmarks, network client. DB lives in the sandbox container
-(`~/Library/Containers/com.kyoku.app/...`), verified working.
+1. Open the Spotify Developer Dashboard and create an app.
+2. Add the Kyoku redirect URI as allowed.
+3. Paste the Client ID into Kyoku Settings.
 
-## Risks (from brief) — Phase 0 dispositions
+Nothing is committed to the repo; the Client ID lives in your local settings only.
 
-- **Python/spotDL embedding**: deferred to Phase 6. Dev machines use PATH
-  lookup (`ProcessRunner.locate`); `SpotDLEngine.bundledBinary()` already
-  looks in `Resources/Backend/`. No bundling decisions made yet.
-- **Background execution**: strategy documented in `SyncScheduler.swift` —
-  foreground Timer → BGTaskScheduler → possible helper in Phase 3.
-  No helper installed in Phase 0.
-- **Sandbox/filesystem**: security-scoped bookmarks via `MusicFolderAccess`;
-  stale-bookmark and missing-folder paths handled.
-- **Apple Music APIs**: Phase 4. No code yet; modular boundary reserved.
-- **Packaging/signing**: ad-hoc local signing works; hardened runtime +
-  notarization deferred to Phase 6.
+## License
 
-## Roadmap
+Apache License 2.0. See [LICENSE](LICENSE).
 
-Phase 1 → done (this phase). Phase 2 → library + player UI. Phase 3 →
-automation. Phase 4 → Apple Music. Phase 5 → power-user settings.
-Phase 6 → bundling/signing/notarization.
+## Credits
+
+* **SpotDL** - The download backbone Kyoku orchestrates and verifies.
+* **yt-dlp + FFmpeg** - Audio extraction and conversion under the hood.
+* **lrclib** - Synced lyrics where available.
+* **Spotify** - Metadata only; your music files stay on your disk.
+
+Built for people who want to own their music. This will always remain open-source and ad-free!
+
+Made with love by **@fastdemo** <3

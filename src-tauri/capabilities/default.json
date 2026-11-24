@@ -1,0 +1,13 @@
+{
+  "identifier": "tauri-cap",
+  "description": "Capabilities for Kyoku",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "fs:allow-read-dir",
+    "fs:allow-read-file",
+    "fs:allow-read-text-file",
+    "opener:allow-open-path"
+  ]
+}
