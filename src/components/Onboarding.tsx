@@ -55,6 +55,7 @@ export function Onboarding() {
   const connectSpotify = useKyoku((s) => s.connectSpotify)
   const settings = useKyoku((s) => s.settings)
   const spotify = useKyoku((s) => s.spotify)
+  const loginProgress = useKyoku((s) => s.loginProgress)
   const error = useKyoku((s) => s.error)
   const [busy, setBusy] = useState(false)
 
@@ -68,6 +69,7 @@ export function Onboarding() {
   }
 
   async function connect() {
+    if (busy) return
     setBusy(true)
     try {
       await connectSpotify()
@@ -105,7 +107,7 @@ export function Onboarding() {
         </p>
         <ActionButton onClick={connect} disabled={busy}>
           {busy && <Loader2 size={16} className="animate-spin" />}
-          {busy ? 'Waiting for browser…' : 'Connect Spotify'}
+          {busy ? (loginProgress ?? 'Waiting for browser…') : 'Connect Spotify'}
         </ActionButton>
         {error && (
           <p className="mt-4 max-w-md text-sm" style={{ color: 'var(--kyoku-accent)' }}>

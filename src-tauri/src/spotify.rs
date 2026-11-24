@@ -67,8 +67,12 @@ pub fn begin_login() -> KyokuResult<AuthUrl> {
         .map_err(|_| KyokuError::DbLocked)?
         .insert(state.clone(), verifier);
 
+    // show_dialog=true: forces the consent screen every time, which is what
+    // makes Spotify issue a fresh refresh_token even if Kyoku was approved
+    // before. Without it, repeat logins return only an access_token and the
+    // app can never persist the session (silent connected:false loop).
     let url = format!(
-        "{}/authorize?response_type=code&client_id={}&scope={}&redirect_uri={}&state={}&code_challenge_method=S256&code_challenge={}&show_dialog=false",
+        "{}/authorize?response_type=code&client_id={}&scope={}&redirect_uri={}&state={}&code_challenge_method=S256&code_challenge={}&show_dialog=true",
         SPOTIFY_ACCOUNTS,
         urlencoding(&id),
         urlencoding("playlist-read-private playlist-read-collaborative user-read-private"),
@@ -106,10 +110,18 @@ fn session_slot() -> &'static Mutex<Option<Session>> {
 }
 
 fn store_refresh_token(token: &str) -> KyokuResult<()> {
+    eprintln!("[kyoku] storing refresh token (len {})", token.len());
     Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .map_err(|e| KyokuError::Keyring(e.to_string()))?
+        .map_err(|e| {
+            eprintln!("[kyoku] keyring entry error: {}", e);
+            KyokuError::Keyring(e.to_string())
+        })?
         .set_password(token)
-        .map_err(|e| KyokuError::Keyring(e.to_string()))?;
+        .map_err(|e| {
+            eprintln!("[kyoku] keyring store error: {}", e);
+            KyokuError::Keyring(e.to_string())
+        })?;
+    eprintln!("[kyoku] refresh token stored");
     Ok(())
 }
 
@@ -161,13 +173,24 @@ async fn exchange_code(code: &str, verifier: &str) -> KyokuResult<TokenResponse>
 /// Spins up a one-shot loopback server on 127.0.0.1:8417, opens the Spotify
 /// consent page, waits for the redirect, then exchanges the code. Times out
 /// after 3 minutes so a forgotten browser tab never hangs the app.
-pub async fn login_flow() -> KyokuResult<SpotifyStatus> {
+pub async fn login_flow(app: tauri::AppHandle) -> KyokuResult<SpotifyStatus> {
+    use tauri::Emitter;
+    let emit = |msg: String| {
+        let _ = app.emit("spotify-login-progress", msg);
+    };
+
     let auth = begin_login()?;
 
+    emit("Starting login server on 127.0.0.1:8417…".to_string());
     let server = tiny_http::Server::http(format!("127.0.0.1:{}", CALLBACK_PORT))
         .map_err(|e| KyokuError::Spotify(format!("callback server failed: {}", e)))?;
 
+    // Open the consent page AFTER the loopback server is listening, so the
+    // redirect can never race the bind. Steal-proof: if the browser is
+    // already on the consent page, this is a harmless re-open.
+    let _ = app.emit("spotify-login-progress", "Opening Spotify in your browser…".to_string());
     open::that(&auth.url).map_err(|e| KyokuError::Spotify(format!("open browser: {}", e)))?;
+    emit("Waiting for Spotify approval in the browser…".to_string());
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     let mut outcome: Option<KyokuResult<(String, String)>> = None;
@@ -238,7 +261,16 @@ pub async fn login_flow() -> KyokuResult<SpotifyStatus> {
     let (code, state) = outcome.ok_or_else(|| {
         KyokuError::Spotify("Login was interrupted before Spotify responded.".to_string())
     })??;
-    complete_login(code, state).await
+    let _ = app.emit(
+        "spotify-login-progress",
+        "Approval received. Exchanging code with Spotify…".to_string(),
+    );
+    let status = complete_login(code, state).await?;
+    let _ = app.emit(
+        "spotify-login-progress",
+        "Connected.".to_string(),
+    );
+    Ok(status)
 }
 
 /// Complete login after the browser redirects back with `?code=&state=` (kept
@@ -254,8 +286,16 @@ pub async fn complete_login(code: String, state: String) -> KyokuResult<SpotifyS
             )
         })?;
     let tokens = exchange_code(&code, &verifier).await?;
-    if let Some(refresh) = tokens.refresh_token {
-        store_refresh_token(&refresh)?;
+    eprintln!("[kyoku] token exchange ok");
+    match tokens.refresh_token {
+        Some(refresh) => store_refresh_token(&refresh)?,
+        None => {
+            return Err(KyokuError::SpotifyAuth(
+                "Spotify didn't return a login token. Remove Kyoku at \
+                 open.spotify.com/account/apps, wait a minute, and connect again."
+                    .to_string(),
+            ))
+        }
     }
     *session_slot()
         .lock()
@@ -332,6 +372,7 @@ struct MeResponse {
 
 pub async fn status() -> KyokuResult<SpotifyStatus> {
     if load_refresh_token()?.is_none() {
+        eprintln!("[kyoku] status: no refresh token in keychain");
         return Ok(SpotifyStatus {
             connected: false,
             display_name: None,

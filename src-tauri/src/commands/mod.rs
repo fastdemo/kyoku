@@ -15,8 +15,8 @@ pub use settings::{get_settings, set_library_root, set_setting, AppSettings};
 /// One-shot PKCE login: opens the browser, waits for the loopback redirect,
 /// exchanges the code, persists the refresh token, returns connection status.
 #[tauri::command]
-pub async fn spotify_login() -> KyokuResult<spotify::SpotifyStatus> {
-    login_flow().await
+pub async fn spotify_login(app: tauri::AppHandle) -> KyokuResult<spotify::SpotifyStatus> {
+    login_flow(app).await
 }
 
 #[tauri::command]

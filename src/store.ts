@@ -82,6 +82,7 @@ interface KyokuState {
   overview: LibraryOverview | null
   settings: AppSettings | null
   spotify: SpotifyStatus | null
+  loginProgress: string | null
   error: string | null
   boot: () => Promise<void>
   setTab: (tab: Tab) => void
@@ -132,6 +133,7 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
   overview: null,
   settings: null,
   spotify: null,
+  loginProgress: null,
   error: null,
 
   boot: async () => {
@@ -177,11 +179,20 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
 
   connectSpotify: async () => {
     try {
-      const status = await invoke<SpotifyStatus>('spotify_login')
-      set({ spotify: status, error: null })
+      const { listen } = await import('@tauri-apps/api/event')
+      const unlisten = await listen<string>('spotify-login-progress', (event) => {
+        set({ loginProgress: event.payload, error: null })
+      })
+      set({ loginProgress: 'Contacting Spotify…' })
+      try {
+        const status = await invoke<SpotifyStatus>('spotify_login')
+        set({ spotify: status, error: null, loginProgress: null })
+      } finally {
+        unlisten()
+      }
       await get().refresh()
     } catch (err) {
-      set({ error: friendlyError(err) })
+      set({ error: friendlyError(err), loginProgress: null })
     }
   },
 
