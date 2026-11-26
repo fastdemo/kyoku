@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { create } from 'zustand'
 
 export interface PlaylistSummary {
@@ -178,20 +179,25 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
   },
 
   connectSpotify: async () => {
+    set({ loginProgress: 'Contacting Spotify…', error: null })
+    let unlisten: (() => void) | null = null
     try {
-      const { listen } = await import('@tauri-apps/api/event')
-      const unlisten = await listen<string>('spotify-login-progress', (event) => {
+      unlisten = await listen<string>('spotify-login-progress', (event) => {
         set({ loginProgress: event.payload, error: null })
       })
-      set({ loginProgress: 'Contacting Spotify…' })
       try {
         const status = await invoke<SpotifyStatus>('spotify_login')
         set({ spotify: status, error: null, loginProgress: null })
       } finally {
-        unlisten()
+        unlisten?.()
       }
       await get().refresh()
     } catch (err) {
+      try {
+        unlisten?.()
+      } catch {
+        /* already cleaned up */
+      }
       set({ error: friendlyError(err), loginProgress: null })
     }
   },
