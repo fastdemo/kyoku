@@ -84,6 +84,7 @@ interface KyokuState {
   settings: AppSettings | null
   spotify: SpotifyStatus | null
   loginProgress: string | null
+  clientIdSet: boolean | null
   error: string | null
   boot: () => Promise<void>
   setTab: (tab: Tab) => void
@@ -111,16 +112,18 @@ async function loadAll(): Promise<{
   overview: LibraryOverview
   settings: AppSettings
   spotify: SpotifyStatus
+  clientIdSet: boolean
 }> {
-  const [overview, settings, spotify] = await Promise.all([
+  const [overview, settings, spotify, clientIdSet] = await Promise.all([
     invoke<LibraryOverview>('get_library_overview'),
     invoke<AppSettings>('get_settings'),
     invoke<SpotifyStatus>('spotify_status').catch(() => ({
       connected: false,
       displayName: null,
     })),
+    invoke<{ saved: boolean }>('spotify_client_id_state').then((r) => r.saved).catch(() => false),
   ])
-  return { overview, settings, spotify }
+  return { overview, settings, spotify, clientIdSet }
 }
 
 export const useKyoku = create<KyokuState>()((set, get) => ({
@@ -135,12 +138,13 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
   settings: null,
   spotify: null,
   loginProgress: null,
+  clientIdSet: null,
   error: null,
 
   boot: async () => {
     try {
-      const { overview, settings, spotify } = await loadAll()
-      set({ overview, settings, spotify, booted: true, error: null })
+      const { overview, settings, spotify, clientIdSet } = await loadAll()
+      set({ overview, settings, spotify, clientIdSet, booted: true, error: null })
     } catch (err) {
       set({ booted: true, error: friendlyError(err) })
     }
@@ -161,8 +165,8 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
 
   refresh: async () => {
     try {
-      const { overview, settings, spotify } = await loadAll()
-      set({ overview, settings, spotify, error: null })
+      const { overview, settings, spotify, clientIdSet } = await loadAll()
+      set({ overview, settings, spotify, clientIdSet, error: null })
     } catch (err) {
       set({ error: friendlyError(err) })
     }

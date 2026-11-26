@@ -12,11 +12,50 @@ const SPOTIFY_API: &str = "https://api.spotify.com/v1";
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8417/callback";
 const KEYRING_SERVICE: &str = "dev.fastdemo.kyoku";
 const KEYRING_USER: &str = "spotify-refresh-token";
+const KEYRING_CLIENT_ID_USER: &str = "spotify-client-id";
 const CALLBACK_PORT: u16 = 8417;
 const CALLBACK_PATH: &str = "/callback";
 
+fn client_id_entry() -> KyokuResult<Entry> {
+    Entry::new(KEYRING_SERVICE, KEYRING_CLIENT_ID_USER)
+        .map_err(|e| KyokuError::Keyring(e.to_string()))
+}
+
+/// Spotify Client ID: keychain first (set via Settings), env var as fallback
+/// for dev builds. Never stored in the repo or the SQLite database.
 fn client_id() -> KyokuResult<String> {
-    std::env::var("KYOKU_SPOTIFY_CLIENT_ID").map_err(|_| KyokuError::SpotifyNotConfigured)
+    if let Ok(entry) = client_id_entry() {
+        match entry.get_password() {
+            Ok(id) if !id.trim().is_empty() => return Ok(id.trim().to_string()),
+            Ok(_) => {}
+            Err(keyring::Error::NoEntry) => {}
+            Err(e) => return Err(KyokuError::Keyring(e.to_string())),
+        }
+    }
+    std::env::var("KYOKU_SPOTIFY_CLIENT_ID")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or(KyokuError::SpotifyNotConfigured)
+}
+
+/// Persist the Client ID to the keychain (called from Settings).
+pub fn store_client_id(id: &str) -> KyokuResult<()> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(KyokuError::SpotifyAuth(
+            "Client ID can't be empty.".to_string(),
+        ));
+    }
+    client_id_entry()?
+        .set_password(trimmed)
+        .map_err(|e| KyokuError::Keyring(e.to_string()))?;
+    Ok(())
+}
+
+/// Is a Client ID available from keychain or env?
+pub fn has_client_id() -> bool {
+    client_id().is_ok()
 }
 
 /// In-memory PKCE verifiers, keyed by `state`. Survives only for the login attempt.

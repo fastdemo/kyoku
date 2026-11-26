@@ -35,6 +35,34 @@ pub async fn disconnect_spotify() -> KyokuResult<spotify::SpotifyStatus> {
     spotify::status().await
 }
 
+/// Save the Spotify Client ID to the keychain (Settings screen). This is the
+/// permanent home for the ID — the KYOKU_SPOTIFY_CLIENT_ID env var remains as
+/// a dev fallback only.
+#[tauri::command]
+pub fn set_spotify_client_id(client_id: String) -> KyokuResult<bool> {
+    spotify::store_client_id(&client_id)?;
+    Ok(spotify::has_client_id())
+}
+
+/// Has a Spotify Client ID been saved (keychain) or provided (env)?
+/// Separate name from the `has_client_id` helper so the command string
+/// survives release-mode symbol merging.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientIdState {
+    pub saved: bool,
+}
+
+/// Has a Spotify Client ID been saved (keychain) or provided (env)?
+/// Returns a struct (not a bare bool) so the command has a distinct
+/// serialization signature in release builds.
+#[tauri::command]
+pub fn spotify_client_id_state() -> KyokuResult<ClientIdState> {
+    Ok(ClientIdState {
+        saved: spotify::has_client_id(),
+    })
+}
+
 // ---------- Playlist import ----------
 
 #[derive(Debug, Clone, Serialize)]

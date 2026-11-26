@@ -1,4 +1,5 @@
-import { FolderOpen, Loader2, Moon, Music2, Sun } from 'lucide-react'
+import { invoke } from '@tauri-apps/api/core'
+import { FolderOpen, KeyRound, Loader2, Moon, Music2, Sun } from 'lucide-react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useState } from 'react'
 import { useKyoku } from '../store'
@@ -50,16 +51,103 @@ function ActionButton({
   )
 }
 
+/** Step 2b: paste Client ID once, stored in the Mac keychain. */
+function ClientIdStep() {
+  const refresh = useKyoku((s) => s.refresh)
+  const [clientId, setClientId] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [problem, setProblem] = useState<string | null>(null)
+
+  async function save() {
+    if (!clientId.trim() || saving) return
+    setSaving(true)
+    setProblem(null)
+    try {
+      await invoke<boolean>('set_spotify_client_id', { clientId: clientId.trim() })
+      await refresh()
+    } catch (err) {
+      setProblem(String(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="mx-auto flex min-h-[70vh] w-full max-w-xl flex-col items-center justify-center px-6 text-center">
+      <div
+        className="mb-6 grid h-16 w-16 place-items-center rounded-3xl"
+        style={{ background: 'var(--kyoku-accent)' }}
+      >
+        <KeyRound size={28} color="#fff" strokeWidth={1.8} />
+      </div>
+      <h1
+        style={{
+          fontFamily: '"Bricolage Grotesque", sans-serif',
+          fontWeight: 800,
+          fontSize: 40,
+          letterSpacing: '-0.03em',
+          lineHeight: 1.05,
+        }}
+      >
+        Your Spotify
+        <br />
+        Client ID
+      </h1>
+      <p className="mt-4 max-w-md text-[15px]" style={{ color: 'var(--kyoku-muted)' }}>
+        Paste the Client ID from your Spotify Developer dashboard app. It's
+        stored in your Mac keychain — never in the repo. One-time setup.
+      </p>
+      <div className="mt-8 flex w-full max-w-md gap-2">
+        <input
+          value={clientId}
+          onChange={(e) => {
+            setClientId(e.target.value)
+            setProblem(null)
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void save()
+          }}
+          placeholder="e.g. a1b2c3d4…"
+          spellCheck={false}
+          autoComplete="off"
+          className="min-w-0 flex-1 rounded-full border bg-transparent px-5 py-3 font-mono text-sm outline-none placeholder:text-[color:var(--kyoku-muted)]"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--kyoku-ink) 14%, transparent)',
+            color: 'var(--kyoku-ink)',
+            background: 'var(--kyoku-raised)',
+          }}
+        />
+        <button
+          onClick={() => void save()}
+          disabled={saving || !clientId.trim()}
+          className="flex shrink-0 items-center gap-1.5 rounded-full px-6 py-3 text-[15px] font-semibold text-white transition-transform duration-150 hover:scale-[1.02] active:scale-[0.98] disabled:opacity-60"
+          style={{ background: 'var(--kyoku-accent)' }}
+        >
+          {saving && <Loader2 size={16} className="animate-spin" />}
+          {saving ? 'Saving…' : 'Save'}
+        </button>
+      </div>
+      {problem && (
+        <p className="mt-4 max-w-md text-sm" style={{ color: 'var(--kyoku-accent)' }}>
+          {problem}
+        </p>
+      )}
+      <p className="mt-6 text-xs" style={{ color: 'var(--kyoku-muted)' }}>
+        Step 2 of 3 — folder ✓ · Client ID · Step 3 connects Spotify
+      </p>
+    </div>
+  )
+}
+
 export function Onboarding() {
   const chooseRoot = useKyoku((s) => s.chooseRoot)
   const connectSpotify = useKyoku((s) => s.connectSpotify)
   const settings = useKyoku((s) => s.settings)
   const spotify = useKyoku((s) => s.spotify)
+  const clientIdSet = useKyoku((s) => s.clientIdSet)
   const loginProgress = useKyoku((s) => s.loginProgress)
   const error = useKyoku((s) => s.error)
   const [busy, setBusy] = useState(false)
-
-  const step: 1 | 2 = settings?.libraryRoot ? 2 : 1
 
   async function pick() {
     const dir = await open({ directory: true, multiple: false, title: 'Choose Kyoku folder' })
@@ -78,14 +166,15 @@ export function Onboarding() {
     }
   }
 
-  if (step === 2) {
+  // Step 1: pick the library folder.
+  if (!settings?.libraryRoot) {
     return (
       <div className="mx-auto flex min-h-[70vh] w-full max-w-xl flex-col items-center justify-center px-6 text-center">
         <div
           className="mb-6 grid h-16 w-16 place-items-center rounded-3xl"
           style={{ background: 'var(--kyoku-accent)' }}
         >
-          <Music2 size={28} color="#fff" strokeWidth={1.8} />
+          <FolderOpen size={28} color="#fff" strokeWidth={1.8} />
         </div>
         <h1
           style={{
@@ -96,39 +185,42 @@ export function Onboarding() {
             lineHeight: 1.05,
           }}
         >
-          Connect
+          Where should
           <br />
-          Spotify
+          Kyoku live?
         </h1>
         <p className="mt-4 max-w-md text-[15px]" style={{ color: 'var(--kyoku-muted)' }}>
-          Kyoku reads your playlist metadata through your own Spotify app.
-          Your browser opens once — approve, and you're done. The refresh token
-          lives in your Mac keychain, never in the repo.
+          Pick a folder on your Mac. Every Spotify playlist you add becomes one
+          folder inside it — FLAC by default, yours forever.
         </p>
-        <ActionButton onClick={connect} disabled={busy}>
-          {busy && <Loader2 size={16} className="animate-spin" />}
-          {busy ? (loginProgress ?? 'Waiting for browser…') : 'Connect Spotify'}
+        <ActionButton onClick={pick}>
+          Choose folder
         </ActionButton>
         {error && (
-          <p className="mt-4 max-w-md text-sm" style={{ color: 'var(--kyoku-accent)' }}>
+          <p className="mt-4 text-sm" style={{ color: 'var(--kyoku-accent)' }}>
             {error}
           </p>
         )}
         <p className="mt-6 text-xs" style={{ color: 'var(--kyoku-muted)' }}>
-          Step 2 of 2 — folder ✓
-          {spotify?.connected && spotify.displayName ? ` · Hi, ${spotify.displayName}` : ''}
+          Step 1 of 3 — folder · Step 2 Client ID · Step 3 connects Spotify
         </p>
       </div>
     )
   }
 
+  // Step 2: Client ID (keychain). Shown until one is saved.
+  if (!clientIdSet) {
+    return <ClientIdStep />
+  }
+
+  // Step 3: OAuth connect.
   return (
     <div className="mx-auto flex min-h-[70vh] w-full max-w-xl flex-col items-center justify-center px-6 text-center">
       <div
         className="mb-6 grid h-16 w-16 place-items-center rounded-3xl"
         style={{ background: 'var(--kyoku-accent)' }}
       >
-        <FolderOpen size={28} color="#fff" strokeWidth={1.8} />
+        <Music2 size={28} color="#fff" strokeWidth={1.8} />
       </div>
       <h1
         style={{
@@ -139,24 +231,27 @@ export function Onboarding() {
           lineHeight: 1.05,
         }}
       >
-        Where should
+        Connect
         <br />
-        Kyoku live?
+        Spotify
       </h1>
       <p className="mt-4 max-w-md text-[15px]" style={{ color: 'var(--kyoku-muted)' }}>
-        Pick a folder on your Mac. Every Spotify playlist you add becomes one
-        folder inside it — FLAC by default, yours forever.
+        Kyoku reads your playlist metadata through your own Spotify app.
+        Your browser opens once — approve, and you're done. The refresh token
+        lives in your Mac keychain, never in the repo.
       </p>
-      <ActionButton onClick={pick}>
-        Choose folder
+      <ActionButton onClick={connect} disabled={busy}>
+        {busy && <Loader2 size={16} className="animate-spin" />}
+        {busy ? (loginProgress ?? 'Waiting for browser…') : 'Connect Spotify'}
       </ActionButton>
       {error && (
-        <p className="mt-4 text-sm" style={{ color: 'var(--kyoku-accent)' }}>
+        <p className="mt-4 max-w-md text-sm" style={{ color: 'var(--kyoku-accent)' }}>
           {error}
         </p>
       )}
       <p className="mt-6 text-xs" style={{ color: 'var(--kyoku-muted)' }}>
-        Step 1 of 2 — folder · Step 2 connects Spotify
+        Step 3 of 3 — folder ✓ · Client ID ✓
+        {spotify?.connected && spotify.displayName ? ` · Hi, ${spotify.displayName}` : ''}
       </p>
     </div>
   )

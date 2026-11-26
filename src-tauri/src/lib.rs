@@ -10,9 +10,11 @@ mod spotify;
 
 use commands::{
     disconnect_spotify, get_library_overview, get_playlist_detail, get_settings,
-    import_spotify_playlist, preview_spotify_playlist, set_library_root, set_setting,
-    spotify_auth_url, spotify_login, spotify_status,
+    import_spotify_playlist, preview_spotify_playlist,
+    set_library_root, set_setting, spotify_auth_url, spotify_login,
+    spotify_status,
 };
+use commands::{set_spotify_client_id, spotify_client_id_state};
 use db::Database;
 use error::KyokuError;
 
@@ -44,6 +46,8 @@ pub fn run() {
             spotify_login,
             spotify_status,
             disconnect_spotify,
+            set_spotify_client_id,
+            spotify_client_id_state,
         ])
         .run(tauri::generate_context!())
         .expect("error while running kyoku");
