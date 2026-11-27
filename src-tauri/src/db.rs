@@ -393,4 +393,208 @@ impl Database {
 
         Ok(diff)
     }
+
+    // ---------- Phase 3: download engine ----------
+
+    /// Lightweight snapshot of one track for the download queue.
+    pub fn next_pending_track(
+        &self,
+        playlist_id: Option<&str>,
+    ) -> KyokuResult<Option<PendingTrack>> {
+        let mut sql = String::from(
+            "SELECT t.id, t.playlist_id, t.spotify_id, t.isrc, t.title, t.artists,
+                    t.album, t.duration_ms, t.track_number, t.attempts,
+                    p.dir_name, t.file_path
+             FROM tracks t JOIN playlists p ON p.id = t.playlist_id
+             WHERE t.job_status IN ('pending','failed') AND t.removed_upstream = 0",
+        );
+        if playlist_id.is_some() {
+            sql.push_str(" AND t.playlist_id = ?1");
+        }
+        sql.push_str(" ORDER BY t.attempts ASC, t.track_number LIMIT 1");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let row = match playlist_id {
+            Some(pid) => stmt.query_map(params![pid], PendingTrack::from_row)?.next(),
+            None => stmt.query_map([], PendingTrack::from_row)?.next(),
+        };
+        match row {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn pending_count(&self, playlist_id: Option<&str>) -> KyokuResult<i64> {
+        let (sql, param): (String, Option<String>) = match playlist_id {
+            Some(pid) => (
+                "SELECT COUNT(*) FROM tracks WHERE job_status IN ('pending','failed')
+                 AND removed_upstream = 0 AND playlist_id = ?1"
+                    .to_string(),
+                Some(pid.to_string()),
+            ),
+            None => (
+                "SELECT COUNT(*) FROM tracks WHERE job_status IN ('pending','failed')
+                 AND removed_upstream = 0"
+                    .to_string(),
+                None,
+            ),
+        };
+        let count: i64 = match param {
+            Some(pid) => self
+                .conn
+                .query_row(&sql, params![pid], |row| row.get(0))?,
+            None => self.conn.query_row(&sql, [], |row| row.get(0))?,
+        };
+        Ok(count)
+    }
+
+    pub fn set_job_status(
+        &self,
+        track_id: &str,
+        status: &str,
+        error: Option<&str>,
+    ) -> KyokuResult<()> {
+        let now = Self::now_iso();
+        self.conn.execute(
+            "UPDATE tracks SET job_status = ?1, last_error = ?2,
+              attempts = attempts + CASE WHEN ?1 IN ('downloading') THEN 1 ELSE 0 END,
+              updated_at = ?3 WHERE id = ?4",
+            params![status, error, now, track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_download_result(
+        &self,
+        track_id: &str,
+        file_path: Option<&str>,
+        file_hash: Option<&str>,
+        match_score: Option<u8>,
+        match_status: &str,
+        art_status: Option<&str>,
+        lyrics_status: Option<&str>,
+    ) -> KyokuResult<()> {
+        let now = Self::now_iso();
+        self.conn.execute(
+            "UPDATE tracks SET job_status = 'done', file_path = COALESCE(?1, file_path),
+              file_hash = COALESCE(?2, file_hash), match_score = ?3,
+              match_status = ?4,
+              art_status = COALESCE(?5, art_status),
+              lyrics_status = COALESCE(?6, lyrics_status),
+              last_error = NULL, updated_at = ?7 WHERE id = ?8",
+            params![
+                file_path,
+                file_hash,
+                match_score.map(i64::from),
+                match_status,
+                art_status,
+                lyrics_status,
+                now,
+                track_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_failure(&self, track_id: &str, error: &str) -> KyokuResult<()> {
+        let now = Self::now_iso();
+        self.conn.execute(
+            "UPDATE tracks SET job_status = 'failed', last_error = ?1, updated_at = ?2
+             WHERE id = ?3",
+            params![error, now, track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn job_counts(&self) -> KyokuResult<JobCounts> {        let mut counts = JobCounts::default();
+        let mut stmt = self.conn.prepare(
+            "SELECT job_status, COUNT(*) FROM tracks
+             WHERE removed_upstream = 0 GROUP BY job_status",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let status: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            Ok((status, count))
+        })?;
+        for row in rows {
+            let (status, count) = row?;
+            match status.as_str() {
+                "pending" => counts.pending = count,
+                "downloading" | "verifying" | "enriching" => counts.active += count,
+                "done" => counts.done = count,
+                "failed" => counts.failed = count,
+                _ => {}
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Find another track's file with the same content hash (dedup).
+    pub fn find_file_by_hash(&self, hash: &str, exclude_id: &str) -> KyokuResult<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_path FROM tracks
+             WHERE file_hash = ?1 AND id != ?2 AND file_path IS NOT NULL LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![hash, exclude_id], |row| row.get(0))?;
+        if let Some(row) = rows.next() {
+            Ok(Some(row?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Small escape hatch for one-off UPDATEs (retry-failed) without growing
+    /// a bespoke method per query. Params are caller-supplied ToSql refs.
+    pub fn conn_execute(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> KyokuResult<usize> {
+        Ok(self.conn.execute(sql, params)?)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct JobCounts {
+    pub pending: i64,
+    pub active: i64,
+    pub done: i64,
+    pub failed: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingTrack {
+    pub id: String,
+    pub playlist_id: String,
+    pub spotify_id: Option<String>,
+    pub isrc: Option<String>,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: Option<String>,
+    pub duration_ms: Option<u32>,
+    pub track_number: Option<u32>,
+    pub attempts: u32,
+    pub dir_name: String,
+    pub file_path: Option<String>,
+}
+
+impl PendingTrack {
+    fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        let artists_json: String = row.get(5)?;
+        let artists: Vec<String> = serde_json::from_str(&artists_json).unwrap_or_default();
+        Ok(PendingTrack {
+            id: row.get(0)?,
+            playlist_id: row.get(1)?,
+            spotify_id: row.get(2)?,
+            isrc: row.get(3)?,
+            title: row.get(4)?,
+            artists,
+            album: row.get(6)?,
+            duration_ms: row.get::<_, Option<i64>>(7)?.and_then(|v| u32::try_from(v).ok()),
+            track_number: row.get::<_, Option<i64>>(8)?.and_then(|v| u32::try_from(v).ok()),
+            attempts: row.get::<_, Option<i64>>(9)?.and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+            dir_name: row.get(10)?,
+            file_path: row.get(11)?,
+        })
+    }
+
+    pub fn display_name(&self) -> String {
+        format!("{} - {}", self.artists.join(", "), self.title)
+    }
 }

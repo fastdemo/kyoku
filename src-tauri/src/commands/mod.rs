@@ -2,7 +2,7 @@ use crate::spotify::{begin_login, disconnect, login_flow, FetchedPlaylist};
 use crate::{db::Database, error::KyokuResult, spotify, AppState};
 use serde::Serialize;
 use std::path::PathBuf;
-use tauri::State;
+use tauri::{Manager, State};
 
 pub mod library;
 pub mod settings;
@@ -183,4 +183,101 @@ pub async fn import_spotify_playlist(
         removed: diff.removed,
         total,
     })
+}
+
+// ---------- Phase 3: download queue ----------
+
+#[tauri::command]
+pub async fn download_start(app: tauri::AppHandle) -> KyokuResult<crate::downloads::QueueState> {
+    let engine = crate::downloads::engine_for(&app);
+    engine.start();
+    download_queue_state(app).await
+}
+
+/// Ask the running pump to stop after the current track. Idempotent.
+#[tauri::command]
+pub async fn download_cancel(app: tauri::AppHandle) -> KyokuResult<crate::downloads::QueueState> {
+    crate::downloads::engine_for(&app).request_cancel();
+    download_queue_state(app).await
+}
+
+/// Snapshot of the queue without starting anything.
+#[tauri::command]
+pub async fn download_queue_state(
+    app: tauri::AppHandle,
+) -> KyokuResult<crate::downloads::QueueState> {
+    let engine = crate::downloads::engine_for(&app);
+    let state = app.state::<AppState>();
+    let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+    let counts = db.job_counts()?;
+    Ok(crate::downloads::QueueState {
+        running: engine.is_running(),
+        current: None,
+        pending: counts.pending,
+        active: counts.active,
+        done: counts.done,
+        failed: counts.failed,
+    })
+}
+
+/// Reset failed tracks to pending so the pump picks them up. Returns count reset.
+#[tauri::command]
+pub async fn download_retry_failed(
+    state: State<'_, AppState>,
+    playlist_id: Option<String>,
+) -> KyokuResult<i64> {
+    let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let reset: i64 = match playlist_id {
+        Some(pid) => db
+            .conn_execute(
+                "UPDATE tracks SET job_status = 'pending', last_error = NULL,
+                 updated_at = ?1 WHERE job_status = 'failed' AND playlist_id = ?2",
+                &[&now as &dyn rusqlite::ToSql, &pid],
+            )? as i64,
+        None => db
+            .conn_execute(
+                "UPDATE tracks SET job_status = 'pending', last_error = NULL,
+                 updated_at = ?1 WHERE job_status = 'failed'",
+                &[&now as &dyn rusqlite::ToSql],
+            )? as i64,
+    };
+    Ok(reset)
+}
+
+/// Which sidecars resolve right now (Settings "checks tools" + Sync Center).
+#[tauri::command]
+pub fn download_tools_status() -> KyokuResult<Vec<crate::tools::ToolStatus>> {
+    match crate::tools::Sidecars::resolve() {
+        Ok(s) => Ok(s.report()),
+        Err(_) => {
+            // Even when nothing resolves, return per-tool availability so the
+            // UI can show exactly what's missing instead of a single error.
+            let probe = |env_key: &str, name: &str| {
+                let from_env = std::env::var(env_key)
+                    .ok()
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.exists());
+                let on_path = std::env::split_paths(
+                    &std::env::var_os("PATH").unwrap_or_default(),
+                )
+                .map(|dir| dir.join(name))
+                .find(|p| p.is_file());
+                let found = from_env.or(on_path);
+                crate::tools::ToolStatus {
+                    name: name.to_string(),
+                    path: found
+                        .clone()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| format!("{} (not found)", name)),
+                    available: found.is_some(),
+                }
+            };
+            Ok(vec![
+                probe("KYOKU_SPOTDL_BIN", "spotdl"),
+                probe("KYOKU_YTDLP_BIN", "yt-dlp"),
+                probe("KYOKU_FFMPEG_BIN", "ffmpeg"),
+            ])
+        }
+    }
 }

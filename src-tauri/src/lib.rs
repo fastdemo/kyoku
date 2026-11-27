@@ -3,11 +3,18 @@ use tauri::{Manager, State};
 
 mod commands;
 mod db;
+mod downloads;
 mod error;
 mod models;
 mod paths;
 mod spotify;
+mod tools;
 
+use commands::download_cancel;
+use commands::download_queue_state;
+use commands::download_retry_failed;
+use commands::download_start;
+use commands::download_tools_status;
 use commands::{
     disconnect_spotify, get_library_overview, get_playlist_detail, get_settings,
     import_spotify_playlist, preview_spotify_playlist,
@@ -48,6 +55,11 @@ pub fn run() {
             disconnect_spotify,
             set_spotify_client_id,
             spotify_client_id_state,
+            download_start,
+            download_cancel,
+            download_queue_state,
+            download_retry_failed,
+            download_tools_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running kyoku");

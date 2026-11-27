@@ -17,7 +17,7 @@ pub enum KyokuError {
     InvalidSetting(String),
     #[error("failed to resolve app data dir: {0}")]
     AppData(String),
-    #[error("Spotify client ID is not set (KYOKU_SPOTIFY_CLIENT_ID)")]
+    #[error("Spotify client ID is not set (add it in Settings)")]
     SpotifyNotConfigured,
     #[error("Spotify error: {0}")]
     Spotify(String),
@@ -25,6 +25,12 @@ pub enum KyokuError {
     SpotifyAuth(String),
     #[error("keyring error: {0}")]
     Keyring(String),
+    #[error("download tool error: {0}")]
+    Tool(String),
+    #[error("{0}")]
+    ToolMissing(String),
+    #[error("download job was cancelled")]
+    Cancelled,
 }
 
 impl Serialize for KyokuError {

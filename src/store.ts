@@ -74,6 +74,31 @@ export interface ImportResult {
   total: number
 }
 
+export interface QueueTrack {
+  id: string
+  playlistId: string
+  title: string
+  artists: string[]
+  attempt: number
+  stage: string
+  logTail: string
+}
+
+export interface QueueState {
+  running: boolean
+  current: QueueTrack | null
+  pending: number
+  active: number
+  done: number
+  failed: number
+}
+
+export interface ToolStatus {
+  name: string
+  path: string
+  available: boolean
+}
+
 type Tab = 'library' | 'sync' | 'settings'
 
 interface KyokuState {
@@ -85,6 +110,8 @@ interface KyokuState {
   spotify: SpotifyStatus | null
   loginProgress: string | null
   clientIdSet: boolean | null
+  queue: QueueState | null
+  downloadError: string | null
   error: string | null
   boot: () => Promise<void>
   setTab: (tab: Tab) => void
@@ -96,6 +123,10 @@ interface KyokuState {
   previewPlaylist: (input: string) => Promise<PreviewResult>
   importPlaylist: (input: string, dirName?: string) => Promise<ImportResult>
   playlistDetail: (playlistId: string) => Promise<PlaylistDetail | null>
+  startDownloads: () => Promise<void>
+  cancelDownloads: () => Promise<void>
+  retryFailed: (playlistId?: string) => Promise<number>
+  subscribeQueue: () => Promise<() => void>
 }
 
 function friendlyError(err: unknown): string {
@@ -103,7 +134,7 @@ function friendlyError(err: unknown): string {
   const match = raw.match(/"([^"]+)"/)
   const msg = match ? match[1] : raw
   if (/SpotifyNotConfigured/i.test(msg)) {
-    return 'Spotify client ID is not configured in this build.'
+    return 'Add your Spotify Client ID in Settings, then connect.'
   }
   return msg.replace(/^Command .*? failed: /, '').replace(/^Error: /, '')
 }
@@ -113,17 +144,28 @@ async function loadAll(): Promise<{
   settings: AppSettings
   spotify: SpotifyStatus
   clientIdSet: boolean
+  queue: QueueState
 }> {
-  const [overview, settings, spotify, clientIdSet] = await Promise.all([
+  const [overview, settings, spotify, clientIdState, queue] = await Promise.all([
     invoke<LibraryOverview>('get_library_overview'),
     invoke<AppSettings>('get_settings'),
     invoke<SpotifyStatus>('spotify_status').catch(() => ({
       connected: false,
       displayName: null,
     })),
-    invoke<{ saved: boolean }>('spotify_client_id_state').then((r) => r.saved).catch(() => false),
+    invoke<{ saved: boolean }>('spotify_client_id_state')
+      .then((r) => r.saved)
+      .catch(() => false),
+    invoke<QueueState>('download_queue_state').catch(() => ({
+      running: false,
+      current: null,
+      pending: 0,
+      active: 0,
+      done: 0,
+      failed: 0,
+    })),
   ])
-  return { overview, settings, spotify, clientIdSet }
+  return { overview, settings, spotify, clientIdSet: clientIdState, queue }
 }
 
 export const useKyoku = create<KyokuState>()((set, get) => ({
@@ -139,12 +181,14 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
   spotify: null,
   loginProgress: null,
   clientIdSet: null,
+  queue: null,
+  downloadError: null,
   error: null,
 
   boot: async () => {
     try {
-      const { overview, settings, spotify, clientIdSet } = await loadAll()
-      set({ overview, settings, spotify, clientIdSet, booted: true, error: null })
+      const { overview, settings, spotify, clientIdSet, queue } = await loadAll()
+      set({ overview, settings, spotify, clientIdSet, queue, booted: true, error: null })
     } catch (err) {
       set({ booted: true, error: friendlyError(err) })
     }
@@ -165,8 +209,8 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
 
   refresh: async () => {
     try {
-      const { overview, settings, spotify, clientIdSet } = await loadAll()
-      set({ overview, settings, spotify, clientIdSet, error: null })
+      const { overview, settings, spotify, clientIdSet, queue } = await loadAll()
+      set({ overview, settings, spotify, clientIdSet, queue, error: null })
     } catch (err) {
       set({ error: friendlyError(err) })
     }
@@ -249,6 +293,51 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
       throw new Error(message)
     }
   },
+
+  startDownloads: async () => {
+    try {
+      const queue = await invoke<QueueState>('download_start')
+      set({ queue, downloadError: null, error: null })
+    } catch (err) {
+      set({ error: friendlyError(err) })
+    }
+  },
+
+  cancelDownloads: async () => {
+    try {
+      const queue = await invoke<QueueState>('download_cancel')
+      set({ queue })
+    } catch (err) {
+      set({ error: friendlyError(err) })
+    }
+  },
+
+  retryFailed: async (playlistId) => {
+    try {
+      const reset = await invoke<number>('download_retry_failed', {
+        playlistId: playlistId ?? null,
+      })
+      await get().refresh()
+      return reset
+    } catch (err) {
+      const message = friendlyError(err)
+      set({ error: message })
+      throw new Error(message)
+    }
+  },
+
+  subscribeQueue: async () => {
+    const unqueue = await listen<QueueState>('download-queue', (event) => {
+      set({ queue: event.payload })
+    })
+    const unerr = await listen<string>('download-error', (event) => {
+      set({ downloadError: event.payload })
+    })
+    return () => {
+      unqueue()
+      unerr()
+    }
+  },
 }))
 
 export function applyStoredTheme(initial: 'light' | 'dark'): void {
@@ -256,7 +345,7 @@ export function applyStoredTheme(initial: 'light' | 'dark'): void {
   try {
     const stored = localStorage.getItem('kyoku:theme')
     if (stored === 'light' || stored === 'dark') theme = stored
-  } catch {
+  } finally {
     /* ignore */
   }
   document.documentElement.dataset.theme = theme
