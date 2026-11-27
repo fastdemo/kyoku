@@ -22,29 +22,36 @@ fn configured_id(state: &State<'_, AppState>) -> KyokuResult<Option<String>> {
 /// One-shot PKCE login: opens the browser, waits for the loopback redirect,
 /// exchanges the code, persists the refresh token, returns connection status.
 #[tauri::command]
-pub async fn spotify_login(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> KyokuResult<spotify::SpotifyStatus> {
-    let configured = configured_id(&state)?;
+pub async fn spotify_login(app: tauri::AppHandle) -> KyokuResult<spotify::SpotifyStatus> {
+    // Client ID read WITHOUT holding the DB mutex across the 3-minute login:
+    // snapshot the value, drop the lock, then run the browser flow lock-free.
+    let configured: Option<String> = {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+        db.get_setting("spotify_client_id")?
+    };
     login_flow(app, configured).await
 }
 
 #[tauri::command]
-pub async fn spotify_status(
-    state: State<'_, AppState>,
-) -> KyokuResult<spotify::SpotifyStatus> {
-    let configured = configured_id(&state)?;
+pub async fn spotify_status(app: tauri::AppHandle) -> KyokuResult<spotify::SpotifyStatus> {
+    let configured: Option<String> = {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+        db.get_setting("spotify_client_id")?
+    };
     let client_id = resolve_client_id(configured)?;
     spotify::status(&client_id).await
 }
 
 #[tauri::command]
-pub async fn disconnect_spotify(
-    state: State<'_, AppState>,
-) -> KyokuResult<spotify::SpotifyStatus> {
+pub async fn disconnect_spotify(app: tauri::AppHandle) -> KyokuResult<spotify::SpotifyStatus> {
     disconnect().await?;
-    let configured = configured_id(&state)?;
+    let configured: Option<String> = {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+        db.get_setting("spotify_client_id")?
+    };
     let client_id = resolve_client_id(configured)?;
     spotify::status(&client_id).await
 }

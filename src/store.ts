@@ -151,10 +151,13 @@ async function loadAll(): Promise<{
   const [overview, settings, spotify, clientIdState, queue] = await Promise.all([
     invoke<LibraryOverview>('get_library_overview'),
     invoke<AppSettings>('get_settings'),
-    invoke<SpotifyStatus>('spotify_status').catch(() => ({
-      connected: false,
-      displayName: null,
-    })),
+    invoke<SpotifyStatus>('spotify_status').catch((e) => {
+      console.error('[kyoku] spotify_status failed at boot:', e)
+      return {
+        connected: false,
+        displayName: null,
+      }
+    }),
     invoke<{ saved: boolean; hint: string }>('spotify_client_id_state')
       .then((r) => ({ saved: r.saved, hint: r.hint }))
       .catch(() => ({ saved: false, hint: '' })),
@@ -253,7 +256,9 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
         set({ loginProgress: event.payload, error: null })
       })
       try {
+        console.info('[kyoku] invoking spotify_login…')
         const status = await invoke<SpotifyStatus>('spotify_login')
+        console.info('[kyoku] spotify_login resolved:', JSON.stringify(status))
         set({ spotify: status, error: null, loginProgress: null })
       } finally {
         unlisten?.()
