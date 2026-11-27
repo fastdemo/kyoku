@@ -12,25 +12,16 @@ const SPOTIFY_API: &str = "https://api.spotify.com/v1";
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8417/callback";
 const KEYRING_SERVICE: &str = "dev.fastdemo.kyoku";
 const KEYRING_USER: &str = "spotify-refresh-token";
-const KEYRING_CLIENT_ID_USER: &str = "spotify-client-id";
 const CALLBACK_PORT: u16 = 8417;
 const CALLBACK_PATH: &str = "/callback";
 
-fn client_id_entry() -> KyokuResult<Entry> {
-    Entry::new(KEYRING_SERVICE, KEYRING_CLIENT_ID_USER)
-        .map_err(|e| KyokuError::Keyring(e.to_string()))
-}
-
-/// Spotify Client ID: keychain first (set via Settings), env var as fallback
-/// for dev builds. Never stored in the repo or the SQLite database.
-fn client_id() -> KyokuResult<String> {
-    if let Ok(entry) = client_id_entry() {
-        match entry.get_password() {
-            Ok(id) if !id.trim().is_empty() => return Ok(id.trim().to_string()),
-            Ok(_) => {}
-            Err(keyring::Error::NoEntry) => {}
-            Err(e) => return Err(KyokuError::Keyring(e.to_string())),
-        }
+/// Spotify Client ID: passed in per call from the settings store (SQLite),
+/// with the env var as a dev fallback. The Client ID is NOT a secret — it
+/// appears in plain sight in every Spotify login URL — so it lives in the
+/// settings table, not the keychain. (The refresh token stays in keychain.)
+pub fn resolve_client_id(configured: Option<String>) -> KyokuResult<String> {
+    if let Some(id) = configured.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return Ok(id);
     }
     std::env::var("KYOKU_SPOTIFY_CLIENT_ID")
         .map(|s| s.trim().to_string())
@@ -39,23 +30,15 @@ fn client_id() -> KyokuResult<String> {
         .ok_or(KyokuError::SpotifyNotConfigured)
 }
 
-/// Persist the Client ID to the keychain (called from Settings).
-pub fn store_client_id(id: &str) -> KyokuResult<()> {
-    let trimmed = id.trim();
+/// Validate + normalize a Client ID before it is stored in settings.
+pub fn normalize_client_id(id: &str) -> KyokuResult<String> {
+    let trimmed = id.trim().to_string();
     if trimmed.is_empty() {
         return Err(KyokuError::SpotifyAuth(
             "Client ID can't be empty.".to_string(),
         ));
     }
-    client_id_entry()?
-        .set_password(trimmed)
-        .map_err(|e| KyokuError::Keyring(e.to_string()))?;
-    Ok(())
-}
-
-/// Is a Client ID available from keychain or env?
-pub fn has_client_id() -> bool {
-    client_id().is_ok()
+    Ok(trimmed)
 }
 
 /// In-memory PKCE verifiers, keyed by `state`. Survives only for the login attempt.
@@ -96,8 +79,8 @@ pub struct SpotifyStatus {
 }
 
 /// Start a PKCE login: returns the Spotify consent URL to open in the browser.
-pub fn begin_login() -> KyokuResult<AuthUrl> {
-    let id = client_id()?;
+pub fn begin_login(configured: Option<String>) -> KyokuResult<AuthUrl> {
+    let id = resolve_client_id(configured)?;
     let verifier = random_string(96);
     let state = random_string(24);
     let challenge = pkce_challenge(&verifier);
@@ -183,8 +166,7 @@ fn delete_refresh_token() -> KyokuResult<()> {
     }
 }
 
-async fn exchange_code(code: &str, verifier: &str) -> KyokuResult<TokenResponse> {
-    let id = client_id()?;
+async fn exchange_code(code: &str, verifier: &str, client_id: &str) -> KyokuResult<TokenResponse> {
     let client = reqwest::Client::new();
     let res = client
         .post(format!("{}/api/token", SPOTIFY_ACCOUNTS))
@@ -192,7 +174,7 @@ async fn exchange_code(code: &str, verifier: &str) -> KyokuResult<TokenResponse>
             ("grant_type", "authorization_code"),
             ("code", code),
             ("redirect_uri", REDIRECT_URI),
-            ("client_id", &id),
+            ("client_id", client_id),
             ("code_verifier", verifier),
         ])
         .send()
@@ -212,13 +194,14 @@ async fn exchange_code(code: &str, verifier: &str) -> KyokuResult<TokenResponse>
 /// Spins up a one-shot loopback server on 127.0.0.1:8417, opens the Spotify
 /// consent page, waits for the redirect, then exchanges the code. Times out
 /// after 3 minutes so a forgotten browser tab never hangs the app.
-pub async fn login_flow(app: tauri::AppHandle) -> KyokuResult<SpotifyStatus> {
+pub async fn login_flow(app: tauri::AppHandle, configured: Option<String>) -> KyokuResult<SpotifyStatus> {
     use tauri::Emitter;
     let emit = |msg: String| {
         let _ = app.emit("spotify-login-progress", msg);
     };
 
-    let auth = begin_login()?;
+    let auth = begin_login(configured.clone())?;
+    let client_id = resolve_client_id(configured)?;
 
     emit("Starting login server on 127.0.0.1:8417…".to_string());
     let server = tiny_http::Server::http(format!("127.0.0.1:{}", CALLBACK_PORT))
@@ -304,7 +287,7 @@ pub async fn login_flow(app: tauri::AppHandle) -> KyokuResult<SpotifyStatus> {
         "spotify-login-progress",
         "Approval received. Exchanging code with Spotify…".to_string(),
     );
-    let status = complete_login(code, state).await?;
+    let status = complete_login(code, state, &client_id).await?;
     let _ = app.emit(
         "spotify-login-progress",
         "Connected.".to_string(),
@@ -314,7 +297,7 @@ pub async fn login_flow(app: tauri::AppHandle) -> KyokuResult<SpotifyStatus> {
 
 /// Complete login after the browser redirects back with `?code=&state=` (kept
 /// for tests and for manual deep-link flows).
-pub async fn complete_login(code: String, state: String) -> KyokuResult<SpotifyStatus> {
+pub async fn complete_login(code: String, state: String, client_id: &str) -> KyokuResult<SpotifyStatus> {
     let verifier = pending()
         .lock()
         .map_err(|_| KyokuError::DbLocked)?
@@ -324,7 +307,7 @@ pub async fn complete_login(code: String, state: String) -> KyokuResult<SpotifyS
                 "Login session expired. Please try connecting again.".to_string(),
             )
         })?;
-    let tokens = exchange_code(&code, &verifier).await?;
+    let tokens = exchange_code(&code, &verifier, client_id).await?;
     eprintln!("[kyoku] token exchange ok");
     match tokens.refresh_token {
         Some(refresh) => store_refresh_token(&refresh)?,
@@ -343,11 +326,10 @@ pub async fn complete_login(code: String, state: String) -> KyokuResult<SpotifyS
         expires_at: std::time::Instant::now()
             + std::time::Duration::from_secs(tokens.expires_in.saturating_sub(60) as u64),
     });
-    status().await
+    status(client_id).await
 }
 
-async fn refresh() -> KyokuResult<String> {
-    let id = client_id()?;
+async fn refresh(client_id: &str) -> KyokuResult<String> {
     let refresh_token =
         load_refresh_token()?.ok_or(KyokuError::SpotifyAuth("Not connected.".to_string()))?;
     let client = reqwest::Client::new();
@@ -356,7 +338,7 @@ async fn refresh() -> KyokuResult<String> {
         .form(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", &refresh_token),
-            ("client_id", &id),
+            ("client_id", client_id),
         ])
         .send()
         .await
@@ -390,7 +372,7 @@ async fn refresh() -> KyokuResult<String> {
 }
 
 /// Valid access token, refreshing transparently when needed.
-pub async fn access_token() -> KyokuResult<String> {
+pub async fn access_token(client_id: &str) -> KyokuResult<String> {
     {
         let guard = session_slot()
             .lock()
@@ -401,7 +383,7 @@ pub async fn access_token() -> KyokuResult<String> {
             }
         }
     }
-    refresh().await
+    refresh(client_id).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -409,7 +391,7 @@ struct MeResponse {
     display_name: Option<String>,
 }
 
-pub async fn status() -> KyokuResult<SpotifyStatus> {
+pub async fn status(client_id: &str) -> KyokuResult<SpotifyStatus> {
     if load_refresh_token()?.is_none() {
         eprintln!("[kyoku] status: no refresh token in keychain");
         return Ok(SpotifyStatus {
@@ -417,7 +399,7 @@ pub async fn status() -> KyokuResult<SpotifyStatus> {
             display_name: None,
         });
     }
-    match access_token().await {
+    match access_token(client_id).await {
         Err(_) => Ok(SpotifyStatus {
             connected: true,
             display_name: None,
@@ -587,8 +569,9 @@ pub fn parse_playlist_id(input: &str) -> KyokuResult<String> {
     ))
 }
 
-pub async fn fetch_playlist(playlist_id: &str) -> KyokuResult<FetchedPlaylist> {
-    let token = access_token().await?;
+pub async fn fetch_playlist(configured: Option<String>, playlist_id: &str) -> KyokuResult<FetchedPlaylist> {
+    let client_id = resolve_client_id(configured)?;
+    let token = access_token(&client_id).await?;
     let client = reqwest::Client::new();
 
     let res = client

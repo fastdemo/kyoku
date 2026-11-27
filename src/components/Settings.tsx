@@ -153,6 +153,9 @@ export function Settings() {
 }
 
 function ClientIdCard() {
+  const refresh = useKyoku((s) => s.refresh)
+  const clientIdSet = useKyoku((s) => s.clientIdSet)
+  const clientIdHint = useKyoku((s) => s.clientIdHint)
   const [clientId, setClientId] = useState('')
   const [saved, setSaved] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -164,9 +167,22 @@ function ClientIdCard() {
     setProblem(null)
     setSaved(false)
     try {
-      await invoke<boolean>('set_spotify_client_id', { clientId: clientId.trim() })
-      setSaved(true)
-      setClientId('')
+      const ok = await invoke<boolean>('set_spotify_client_id', { clientId: clientId.trim() })
+      if (!ok) {
+        setProblem('Save reported failure. Try again.')
+        return
+      }
+      await refresh()
+      // Re-read the store AFTER refresh and confirm the gate actually flipped.
+      const state = useKyoku.getState()
+      if (state.clientIdSet === true) {
+        setSaved(true)
+        setClientId('')
+      } else {
+        setProblem(
+          'Saved, but Kyoku cannot see it yet (hint: none). Quit and reopen Kyoku, then check Settings.',
+        )
+      }
     } catch (err) {
       setProblem(String(err))
     } finally {
@@ -182,10 +198,22 @@ function ClientIdCard() {
         borderColor: 'color-mix(in srgb, var(--kyoku-ink) 10%, transparent)',
       }}
     >
-      <p className="text-sm font-semibold">Spotify Client ID</p>
+      <div className="flex items-baseline justify-between gap-3">
+        <p className="text-sm font-semibold">Spotify Client ID</p>
+        {clientIdSet === true && (
+          <p className="font-mono text-[11px]" style={{ color: 'var(--kyoku-muted)' }}>
+            active {clientIdHint || '(saved)'}
+          </p>
+        )}
+        {clientIdSet === false && (
+          <p className="text-[11px]" style={{ color: 'var(--kyoku-accent)' }}>
+            not saved yet
+          </p>
+        )}
+      </div>
       <p className="mt-1 text-xs" style={{ color: 'var(--kyoku-muted)' }}>
-        From your Spotify Developer dashboard app. Stored in your Mac keychain —
-        never in the repo. One-time setup.
+        From your Spotify Developer dashboard app. Stored with your other
+        settings on this Mac — never in the repo. One-time setup.
       </p>
       <div className="mt-3 flex gap-2">
         <input

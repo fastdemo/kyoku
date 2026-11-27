@@ -63,8 +63,19 @@ function ClientIdStep() {
     setSaving(true)
     setProblem(null)
     try {
-      await invoke<boolean>('set_spotify_client_id', { clientId: clientId.trim() })
+      const ok = await invoke<boolean>('set_spotify_client_id', { clientId: clientId.trim() })
+      if (!ok) {
+        setProblem('Save reported failure. Try again.')
+        return
+      }
       await refresh()
+      // Confirm the gate flipped before moving on — no silent advances.
+      const state = useKyoku.getState()
+      if (state.clientIdSet !== true) {
+        setProblem(
+          'Saved, but Kyoku cannot see it yet (hint: none). Quit and reopen Kyoku, then check Settings.',
+        )
+      }
     } catch (err) {
       setProblem(String(err))
     } finally {
@@ -95,7 +106,8 @@ function ClientIdStep() {
       </h1>
       <p className="mt-4 max-w-md text-[15px]" style={{ color: 'var(--kyoku-muted)' }}>
         Paste the Client ID from your Spotify Developer dashboard app. It's
-        stored in your Mac keychain — never in the repo. One-time setup.
+        stored with your other settings on this Mac — never in the repo.
+        One-time setup.
       </p>
       <div className="mt-8 flex w-full max-w-md gap-2">
         <input

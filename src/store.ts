@@ -110,6 +110,7 @@ interface KyokuState {
   spotify: SpotifyStatus | null
   loginProgress: string | null
   clientIdSet: boolean | null
+  clientIdHint: string
   queue: QueueState | null
   downloadError: string | null
   error: string | null
@@ -144,6 +145,7 @@ async function loadAll(): Promise<{
   settings: AppSettings
   spotify: SpotifyStatus
   clientIdSet: boolean
+  clientIdHint: string
   queue: QueueState
 }> {
   const [overview, settings, spotify, clientIdState, queue] = await Promise.all([
@@ -153,9 +155,9 @@ async function loadAll(): Promise<{
       connected: false,
       displayName: null,
     })),
-    invoke<{ saved: boolean }>('spotify_client_id_state')
-      .then((r) => r.saved)
-      .catch(() => false),
+    invoke<{ saved: boolean; hint: string }>('spotify_client_id_state')
+      .then((r) => ({ saved: r.saved, hint: r.hint }))
+      .catch(() => ({ saved: false, hint: '' })),
     invoke<QueueState>('download_queue_state').catch(() => ({
       running: false,
       current: null,
@@ -165,7 +167,14 @@ async function loadAll(): Promise<{
       failed: 0,
     })),
   ])
-  return { overview, settings, spotify, clientIdSet: clientIdState, queue }
+  return {
+    overview,
+    settings,
+    spotify,
+    clientIdSet: clientIdState.saved,
+    clientIdHint: clientIdState.hint,
+    queue,
+  }
 }
 
 export const useKyoku = create<KyokuState>()((set, get) => ({
@@ -181,14 +190,24 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
   spotify: null,
   loginProgress: null,
   clientIdSet: null,
+  clientIdHint: '',
   queue: null,
   downloadError: null,
   error: null,
 
   boot: async () => {
     try {
-      const { overview, settings, spotify, clientIdSet, queue } = await loadAll()
-      set({ overview, settings, spotify, clientIdSet, queue, booted: true, error: null })
+      const { overview, settings, spotify, clientIdSet, clientIdHint, queue } = await loadAll()
+      set({
+        overview,
+        settings,
+        spotify,
+        clientIdSet,
+        clientIdHint,
+        queue,
+        booted: true,
+        error: null,
+      })
     } catch (err) {
       set({ booted: true, error: friendlyError(err) })
     }
@@ -209,8 +228,8 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
 
   refresh: async () => {
     try {
-      const { overview, settings, spotify, clientIdSet, queue } = await loadAll()
-      set({ overview, settings, spotify, clientIdSet, queue, error: null })
+      const { overview, settings, spotify, clientIdSet, clientIdHint, queue } = await loadAll()
+      set({ overview, settings, spotify, clientIdSet, clientIdHint, queue, error: null })
     } catch (err) {
       set({ error: friendlyError(err) })
     }

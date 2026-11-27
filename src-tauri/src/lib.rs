@@ -18,7 +18,7 @@ use commands::download_tools_status;
 use commands::{
     disconnect_spotify, get_library_overview, get_playlist_detail, get_settings,
     import_spotify_playlist, preview_spotify_playlist,
-    set_library_root, set_setting, spotify_auth_url, spotify_login,
+    set_library_root, set_setting, spotify_login,
     spotify_status,
 };
 use commands::{set_spotify_client_id, spotify_client_id_state};
@@ -49,7 +49,6 @@ pub fn run() {
             preview_spotify_playlist,
             set_library_root,
             set_setting,
-            spotify_auth_url,
             spotify_login,
             spotify_status,
             disconnect_spotify,
