@@ -72,9 +72,9 @@ function ClientIdStep() {
       // Confirm the gate flipped before moving on — no silent advances.
       const state = useKyoku.getState()
       if (state.clientIdSet !== true) {
-        setProblem(
-          'Saved, but Kyoku cannot see it yet (hint: none). Quit and reopen Kyoku, then check Settings.',
-        )
+        const detail = state.error ? ` Error: ${state.error}` : ''
+        const hint = state.clientIdHint ? ` Hint: ${state.clientIdHint}` : ' (hint: none)'
+        setProblem(`Saved, but Kyoku cannot see it yet.${hint}${detail}`)
       }
     } catch (err) {
       setProblem(String(err))
