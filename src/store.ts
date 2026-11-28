@@ -120,6 +120,8 @@ interface KyokuState {
   refresh: () => Promise<void>
   chooseRoot: (path: string) => Promise<void>
   connectSpotify: () => Promise<void>
+  manualStart: () => Promise<void>
+  manualFinish: (pasted: string) => Promise<void>
   disconnectSpotify: () => Promise<void>
   previewPlaylist: (input: string) => Promise<PreviewResult>
   importPlaylist: (input: string, dirName?: string) => Promise<ImportResult>
@@ -270,6 +272,27 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
       } catch {
         /* already cleaned up */
       }
+      set({ error: friendlyError(err), loginProgress: null })
+    }
+  },
+
+  manualStart: async () => {
+    try {
+      set({ loginProgress: 'Opening Spotify…', error: null })
+      await invoke('spotify_manual_start')
+      set({ loginProgress: null })
+    } catch (err) {
+      set({ error: friendlyError(err), loginProgress: null })
+    }
+  },
+
+  manualFinish: async (pasted) => {
+    try {
+      set({ loginProgress: 'Finishing login…', error: null })
+      const status = await invoke<SpotifyStatus>('spotify_manual_finish', { pasted })
+      set({ spotify: status, error: null, loginProgress: null })
+      await get().refresh()
+    } catch (err) {
       set({ error: friendlyError(err), loginProgress: null })
     }
   },

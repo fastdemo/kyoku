@@ -80,6 +80,34 @@ pub fn set_spotify_client_id(
     Ok(true)
 }
 
+/// Manual login step 1: open Spotify without the loopback server.
+#[tauri::command]
+pub async fn spotify_manual_start(
+    app: tauri::AppHandle,
+) -> KyokuResult<spotify::AuthUrl> {
+    let configured: Option<String> = {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+        db.get_setting("spotify_client_id")?
+    };
+    spotify::manual_start(configured)
+}
+
+/// Manual login step 2: finish using the URL the user pasted from the
+/// browser address bar (or the `code=…&state=…` part of it).
+#[tauri::command]
+pub async fn spotify_manual_finish(
+    app: tauri::AppHandle,
+    pasted: String,
+) -> KyokuResult<spotify::SpotifyStatus> {
+    let configured: Option<String> = {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+        db.get_setting("spotify_client_id")?
+    };
+    spotify::manual_finish(&app, configured, pasted).await
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientIdState {

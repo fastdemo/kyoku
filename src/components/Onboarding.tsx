@@ -52,6 +52,90 @@ function ActionButton({
 }
 
 /** Step 2b: paste Client ID once, stored in the Mac keychain. */
+function ManualLogin() {
+  const manualStart = useKyoku((s) => s.manualStart)
+  const manualFinish = useKyoku((s) => s.manualFinish)
+  const loginProgress = useKyoku((s) => s.loginProgress)
+  const [pasted, setPasted] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<string | null>(null)
+
+  async function finish() {
+    if (!pasted.trim() || busy) return
+    setBusy(true)
+    setNote(null)
+    try {
+      await manualFinish(pasted.trim())
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div
+      className="mt-6 w-full max-w-md rounded-2xl border px-5 py-4 text-left"
+      style={{
+        background: 'var(--kyoku-raised)',
+        borderColor: 'color-mix(in srgb, var(--kyoku-ink) 10%, transparent)',
+      }}
+    >
+      <p className="text-sm font-semibold">Manual login</p>
+      <p className="mt-1 text-xs leading-relaxed" style={{ color: 'var(--kyoku-muted)' }}>
+        1. Open Spotify and approve. The page will fail to load — that's expected.
+        <br />
+        2. Copy the <span className="font-mono">127.0.0.1:8417/…</span> URL from the
+        address bar.
+        <br />
+        3. Paste it below and finish.
+      </p>
+      <button
+        onClick={() => void manualStart()}
+        className="mt-3 w-full rounded-full border px-4 py-2 text-[13px] font-medium transition-transform duration-150 hover:scale-[1.01] active:scale-[0.99]"
+        style={{
+          borderColor: 'color-mix(in srgb, var(--kyoku-ink) 14%, transparent)',
+          color: 'var(--kyoku-ink)',
+        }}
+      >
+        {loginProgress === 'Opening Spotify…' ? 'Opening…' : 'Open Spotify approval page'}
+      </button>
+      <div className="mt-3 flex gap-2">
+        <input
+          value={pasted}
+          onChange={(e) => {
+            setPasted(e.target.value)
+            setNote(null)
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void finish()
+          }}
+          placeholder="http://127.0.0.1:8417/callback?code=…&state=…"
+          spellCheck={false}
+          autoComplete="off"
+          className="min-w-0 flex-1 rounded-full border bg-transparent px-4 py-2 font-mono text-[12px] outline-none placeholder:text-[color:var(--kyoku-muted)]"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--kyoku-ink) 14%, transparent)',
+            color: 'var(--kyoku-ink)',
+          }}
+        />
+        <button
+          onClick={() => void finish()}
+          disabled={busy || !pasted.trim()}
+          className="flex shrink-0 items-center gap-1.5 rounded-full px-4 py-2 text-[13px] font-semibold text-white transition-transform duration-150 hover:scale-[1.02] active:scale-[0.98] disabled:opacity-60"
+          style={{ background: 'var(--kyoku-accent)' }}
+        >
+          {busy && <Loader2 size={14} className="animate-spin" />}
+          {busy ? 'Finishing…' : 'Finish'}
+        </button>
+      </div>
+      {note && (
+        <p className="mt-2 text-[12px]" style={{ color: 'var(--kyoku-muted)' }}>
+          {note}
+        </p>
+      )}
+    </div>
+  )
+}
+
 function ClientIdStep() {
   const refresh = useKyoku((s) => s.refresh)
   const [clientId, setClientId] = useState('')
@@ -261,6 +345,7 @@ export function Onboarding() {
           {error}
         </p>
       )}
+      <ManualLogin />
       <p className="mt-6 text-xs" style={{ color: 'var(--kyoku-muted)' }}>
         Step 3 of 3 — folder ✓ · Client ID ✓
         {spotify?.connected && spotify.displayName ? ` · Hi, ${spotify.displayName}` : ''}

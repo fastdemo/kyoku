@@ -22,6 +22,7 @@ use commands::{
     spotify_status,
 };
 use commands::{set_spotify_client_id, spotify_client_id_state};
+use commands::{spotify_manual_finish, spotify_manual_start};
 use db::Database;
 use error::KyokuError;
 
@@ -54,6 +55,8 @@ pub fn run() {
             disconnect_spotify,
             set_spotify_client_id,
             spotify_client_id_state,
+            spotify_manual_start,
+            spotify_manual_finish,
             download_start,
             download_cancel,
             download_queue_state,

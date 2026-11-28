@@ -108,6 +108,24 @@ pub fn begin_login(configured: Option<String>) -> KyokuResult<AuthUrl> {
     })
 }
 
+/// Persistent diagnostic log. Every login step lands here so a failure can be
+/// read from disk instead of inferred from the UI.
+pub fn log_line(msg: &str) {
+    eprintln!("[kyoku] {}", msg);
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    if let Ok(dir) = crate::paths::app_data_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("login.log"))
+        {
+            let _ = writeln!(f, "{} {}", stamp, msg);
+        }
+    }
+}
+
 fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
@@ -240,7 +258,13 @@ async fn exchange_code(code: &str, verifier: &str, client_id: &str) -> KyokuResu
         .await
         .map_err(|e| KyokuError::Spotify(e.to_string()))?;
     if !res.status().is_success() {
+        let status = res.status();
         let body = res.text().await.unwrap_or_default();
+        log_line(&format!(
+            "exchange_code: HTTP {} body: {}",
+            status,
+            &body[..body.len().min(300)]
+        ));
         return Err(KyokuError::Spotify(format!("token exchange failed: {}", body)));
     }
     res.json::<TokenResponse>()
@@ -259,18 +283,33 @@ pub async fn login_flow(app: tauri::AppHandle, configured: Option<String>) -> Ky
         let _ = app.emit("spotify-login-progress", msg);
     };
 
+    log_line("login_flow: start");
     let auth = begin_login(configured.clone())?;
     let client_id = resolve_client_id(configured)?;
+    log_line(&format!(
+        "login_flow: auth url built (client_id len {})",
+        client_id.len()
+    ));
 
     emit("Starting login server on 127.0.0.1:8417…".to_string());
     let server = tiny_http::Server::http(format!("127.0.0.1:{}", CALLBACK_PORT))
-        .map_err(|e| KyokuError::Spotify(format!("callback server failed: {}", e)))?;
+        .map_err(|e| {
+            log_line(&format!("login_flow: callback bind FAILED: {}", e));
+            KyokuError::Spotify(format!("callback server failed: {}", e))
+        })?;
+    log_line(&format!("login_flow: listening on {}", CALLBACK_PORT));
 
     // Open the consent page AFTER the loopback server is listening, so the
     // redirect can never race the bind. Steal-proof: if the browser is
     // already on the consent page, this is a harmless re-open.
     let _ = app.emit("spotify-login-progress", "Opening Spotify in your browser…".to_string());
-    open::that(&auth.url).map_err(|e| KyokuError::Spotify(format!("open browser: {}", e)))?;
+    match open::that(&auth.url) {
+        Ok(()) => log_line("login_flow: browser opened"),
+        Err(e) => {
+            log_line(&format!("login_flow: open browser FAILED: {}", e));
+            return Err(KyokuError::Spotify(format!("open browser: {}", e)));
+        }
+    }
     emit("Waiting for Spotify approval in the browser…".to_string());
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
@@ -290,6 +329,7 @@ pub async fn login_flow(app: tauri::AppHandle, configured: Option<String>) -> Ky
         }
 
         let url = request.url().to_string();
+        log_line(&format!("login_flow: request received: {}", &url[..url.len().min(160)]));
         if url == CALLBACK_PATH
             || url.starts_with(&format!("{}?", CALLBACK_PATH))
         {
@@ -306,6 +346,7 @@ pub async fn login_flow(app: tauri::AppHandle, configured: Option<String>) -> Ky
                     .into_owned()
                     .collect();
             if let Some(err) = params.get("error") {
+                log_line(&format!("login_flow: spotify returned error={}", err));
                 outcome = Some(Err(KyokuError::SpotifyAuth(format!(
                     "Spotify refused login ({}).",
                     err
@@ -320,6 +361,11 @@ pub async fn login_flow(app: tauri::AppHandle, configured: Option<String>) -> Ky
             }
             match (params.get("code"), params.get("state")) {
                 (Some(code), Some(state)) => {
+                    log_line(&format!(
+                        "login_flow: got code (len {}) state (len {})",
+                        code.len(),
+                        state.len()
+                    ));
                     outcome = Some(Ok((code.clone(), state.clone())));
                     let _ = request.respond(
                         tiny_http::Response::from_string(
@@ -366,23 +412,30 @@ pub async fn complete_login(
     state: String,
     client_id: &str,
 ) -> KyokuResult<SpotifyStatus> {
+    log_line("complete_login: looking up PKCE verifier");
     let verifier = pending()
         .lock()
         .map_err(|_| KyokuError::DbLocked)?
         .remove(&state)
         .ok_or_else(|| {
+            log_line("complete_login: PKCE verifier MISSING for state (session lost)");
             KyokuError::SpotifyAuth(
                 "Login session expired. Please try connecting again.".to_string(),
             )
         })?;
+    log_line("complete_login: verifier found, exchanging code");
     let tokens = exchange_code(&code, &verifier, client_id).await?;
-    eprintln!("[kyoku] token exchange ok");
+    log_line(&format!(
+        "complete_login: token exchange OK (refresh token present: {})",
+        tokens.refresh_token.is_some()
+    ));
     match tokens.refresh_token {
         Some(refresh) => {
             // KEY DIAGNOSTIC: keychain write is the prime suspect for silent
             // post-approval failure (c). Surface every outcome as a progress
             // event so the button narrates instead of dying quietly.
             store_refresh_token(&refresh)?;
+            log_line("complete_login: refresh token persisted");
         }
         None => {
             return Err(KyokuError::SpotifyAuth(
@@ -465,7 +518,12 @@ struct MeResponse {
 }
 
 pub async fn status(client_id: &str) -> KyokuResult<SpotifyStatus> {
-    if load_refresh_token()?.is_none() {
+    let stored = load_refresh_token()?;
+    log_line(&format!(
+        "status: refresh token present: {}",
+        stored.is_some()
+    ));
+    if stored.is_none() {
         eprintln!("[kyoku] status: no refresh token in keychain");
         return Ok(SpotifyStatus {
             connected: false,
@@ -714,6 +772,71 @@ pub async fn fetch_playlist(configured: Option<String>, playlist_id: &str) -> Ky
         cover_url: page.images.into_iter().next().map(|i| i.url),
         tracks,
     })
+}
+
+/// Manual login, step 1: build the consent URL and open the browser WITHOUT
+/// starting the loopback server. The redirect will fail to load (nothing is
+/// listening) and the browser address bar keeps the `?code=…&state=…` values,
+/// which the user pastes back into step 2. This bypasses ports, firewalls,
+/// sandboxing, and every timing issue the loopback path can hit.
+pub fn manual_start(configured: Option<String>) -> KyokuResult<AuthUrl> {
+    log_line("manual_start: building auth url (no loopback server)");
+    let auth = begin_login(configured)?;
+    match open::that(&auth.url) {
+        Ok(()) => log_line("manual_start: browser opened"),
+        Err(e) => log_line(&format!("manual_start: open browser FAILED: {}", e)),
+    }
+    Ok(auth)
+}
+
+/// Manual login, step 2: accept whatever the user pasted (full redirect URL,
+/// query string, or `code=…&state=…`) and finish the PKCE exchange.
+pub async fn manual_finish(
+    app: &tauri::AppHandle,
+    configured: Option<String>,
+    pasted: String,
+) -> KyokuResult<SpotifyStatus> {
+    let client_id = resolve_client_id(configured)?;
+    let trimmed = pasted.trim();
+    log_line(&format!(
+        "manual_finish: pasted input len {}",
+        trimmed.len()
+    ));
+
+    // Accept a full URL, a bare query string, or just "code=..&state=..".
+    let query = trimmed
+        .split_once('?')
+        .map(|(_, q)| q)
+        .unwrap_or(trimmed);
+    let params: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
+
+    let code = params
+        .get("code")
+        .cloned()
+        .ok_or_else(|| {
+            log_line("manual_finish: no code= found in pasted text");
+            KyokuError::SpotifyAuth(
+                "That text doesn't contain a Spotify login code. Copy the full address bar URL after approving.".to_string(),
+            )
+        })?;
+    let state = params.get("state").cloned().unwrap_or_default();
+    if state.is_empty() {
+        log_line("manual_finish: no state= found (continuing with code only)");
+    }
+    log_line(&format!(
+        "manual_finish: code len {} state len {}",
+        code.len(),
+        state.len()
+    ));
+
+    let status = complete_login(app, code, state, &client_id).await?;
+    log_line(&format!(
+        "manual_finish: done, connected={}",
+        status.connected
+    ));
+    Ok(status)
 }
 
 #[cfg(test)]
