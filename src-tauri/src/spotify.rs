@@ -185,49 +185,50 @@ fn remove_fallback_token() {
 }
 
 fn store_refresh_token(token: &str) -> KyokuResult<()> {
-    eprintln!("[kyoku] storing refresh token (len {})", token.len());
+    // File store is AUTHORITATIVE. The macOS keychain in an unsigned/ad-hoc
+    // build reports a successful write and then returns NoEntry on the very
+    // next read (verified in login.log: "persisted" immediately followed by
+    // "refresh token present: false"). So we always persist to an owner-only
+    // file, and treat the keychain as a best-effort extra copy.
+    write_fallback_token(token).map_err(|e| {
+        log_line(&format!("store_refresh_token: FILE WRITE FAILED: {}", e));
+        KyokuError::Spotify(format!("Could not save login: {}", e))
+    })?;
+    log_line("store_refresh_token: written to file store");
+
     match Entry::new(KEYRING_SERVICE, KEYRING_USER) {
         Ok(entry) => match entry.set_password(token) {
-            Ok(()) => {
-                eprintln!("[kyoku] refresh token stored in keychain");
-                remove_fallback_token();
-                return Ok(());
-            }
-            Err(e) => {
-                eprintln!("[kyoku] keyring store failed, using file fallback: {}", e);
-            }
+            Ok(()) => log_line("store_refresh_token: also written to keychain"),
+            Err(e) => log_line(&format!(
+                "store_refresh_token: keychain write skipped ({})",
+                e
+            )),
         },
-        Err(e) => {
-            eprintln!("[kyoku] keyring entry failed, using file fallback: {}", e);
-        }
-    }
-    // Keychain unavailable (sandboxed unsigned build, locked keychain, CI):
-    // persist to an owner-only file instead of failing the whole login.
-    write_fallback_token(token).map_err(|e| {
-        KyokuError::Spotify(format!(
-            "Could not save login (keychain and file backup both failed: {}).",
+        Err(e) => log_line(&format!(
+            "store_refresh_token: keychain unavailable ({})",
             e
-        ))
-    })?;
-    eprintln!("[kyoku] refresh token stored in file fallback");
+        )),
+    }
     Ok(())
 }
 
 fn load_refresh_token() -> KyokuResult<Option<String>> {
-    match Entry::new(KEYRING_SERVICE, KEYRING_USER) {
-        Ok(entry) => match entry.get_password() {
-            Ok(pw) => Ok(Some(pw)),
-            Err(keyring::Error::NoEntry) => Ok(read_fallback_token()),
-            Err(e) => {
-                eprintln!("[kyoku] keyring read failed, checking file fallback: {}", e);
-                Ok(read_fallback_token())
+    // Read the authoritative file store first; keychain only as a migration
+    // path for installs that logged in before the file store existed.
+    if let Some(token) = read_fallback_token() {
+        return Ok(Some(token));
+    }
+    if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+        if let Ok(pw) = entry.get_password() {
+            if !pw.trim().is_empty() {
+                log_line("load_refresh_token: recovered from keychain");
+                // Promote it into the file store so next boot is instant.
+                let _ = write_fallback_token(&pw);
+                return Ok(Some(pw));
             }
-        },
-        Err(e) => {
-            eprintln!("[kyoku] keyring unavailable, checking file fallback: {}", e);
-            Ok(read_fallback_token())
         }
     }
+    Ok(None)
 }
 
 fn delete_refresh_token() -> KyokuResult<()> {
@@ -842,6 +843,17 @@ pub async fn manual_finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_token_store_roundtrips() {
+        // Uses the real app data dir; writes and removes immediately.
+        let token = "unit-test-refresh-token-value";
+        write_fallback_token(token).expect("write");
+        let got = read_fallback_token();
+        assert_eq!(got.as_deref(), Some(token));
+        remove_fallback_token();
+        assert!(read_fallback_token().is_none());
+    }
 
     #[test]
     fn parses_all_playlist_id_forms() {
