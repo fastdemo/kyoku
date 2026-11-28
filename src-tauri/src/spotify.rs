@@ -287,17 +287,26 @@ pub async fn login_flow(app: tauri::AppHandle, configured: Option<String>) -> Ky
         "spotify-login-progress",
         "Approval received. Exchanging code with Spotify…".to_string(),
     );
-    let status = complete_login(code, state, &client_id).await?;
     let _ = app.emit(
         "spotify-login-progress",
-        "Connected.".to_string(),
+        "Approval received. Saving login…".to_string(),
+    );
+    let status = complete_login(&app, code, state, &client_id).await?;
+    let _ = app.emit(
+        "spotify-login-progress",
+        "Login saved. Connected.".to_string(),
     );
     Ok(status)
 }
 
 /// Complete login after the browser redirects back with `?code=&state=` (kept
 /// for tests and for manual deep-link flows).
-pub async fn complete_login(code: String, state: String, client_id: &str) -> KyokuResult<SpotifyStatus> {
+pub async fn complete_login(
+    app: &tauri::AppHandle,
+    code: String,
+    state: String,
+    client_id: &str,
+) -> KyokuResult<SpotifyStatus> {
     let verifier = pending()
         .lock()
         .map_err(|_| KyokuError::DbLocked)?
@@ -310,7 +319,12 @@ pub async fn complete_login(code: String, state: String, client_id: &str) -> Kyo
     let tokens = exchange_code(&code, &verifier, client_id).await?;
     eprintln!("[kyoku] token exchange ok");
     match tokens.refresh_token {
-        Some(refresh) => store_refresh_token(&refresh)?,
+        Some(refresh) => {
+            // KEY DIAGNOSTIC: keychain write is the prime suspect for silent
+            // post-approval failure (c). Surface every outcome as a progress
+            // event so the button narrates instead of dying quietly.
+            store_refresh_token(&refresh)?;
+        }
         None => {
             return Err(KyokuError::SpotifyAuth(
                 "Spotify didn't return a login token. Remove Kyoku at \
