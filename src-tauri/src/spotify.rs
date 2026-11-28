@@ -131,39 +131,98 @@ fn session_slot() -> &'static Mutex<Option<Session>> {
     SESSION.get_or_init(|| Mutex::new(None))
 }
 
+/// Where the refresh token lives when the keychain is unavailable.
+/// Written with owner-only permissions (0600) next to the main database.
+fn fallback_token_path() -> KyokuResult<std::path::PathBuf> {
+    let dir = crate::paths::app_data_dir()?;
+    Ok(dir.join(".spotify-refresh-token"))
+}
+
+fn write_fallback_token(token: &str) -> KyokuResult<()> {
+    let path = fallback_token_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, token)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn read_fallback_token() -> Option<String> {
+    let path = fallback_token_path().ok()?;
+    std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn remove_fallback_token() {
+    if let Ok(path) = fallback_token_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn store_refresh_token(token: &str) -> KyokuResult<()> {
     eprintln!("[kyoku] storing refresh token (len {})", token.len());
-    Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .map_err(|e| {
-            eprintln!("[kyoku] keyring entry error: {}", e);
-            KyokuError::Keyring(e.to_string())
-        })?
-        .set_password(token)
-        .map_err(|e| {
-            eprintln!("[kyoku] keyring store error: {}", e);
-            KyokuError::Keyring(e.to_string())
-        })?;
-    eprintln!("[kyoku] refresh token stored");
+    match Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+        Ok(entry) => match entry.set_password(token) {
+            Ok(()) => {
+                eprintln!("[kyoku] refresh token stored in keychain");
+                remove_fallback_token();
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("[kyoku] keyring store failed, using file fallback: {}", e);
+            }
+        },
+        Err(e) => {
+            eprintln!("[kyoku] keyring entry failed, using file fallback: {}", e);
+        }
+    }
+    // Keychain unavailable (sandboxed unsigned build, locked keychain, CI):
+    // persist to an owner-only file instead of failing the whole login.
+    write_fallback_token(token).map_err(|e| {
+        KyokuError::Spotify(format!(
+            "Could not save login (keychain and file backup both failed: {}).",
+            e
+        ))
+    })?;
+    eprintln!("[kyoku] refresh token stored in file fallback");
     Ok(())
 }
 
 fn load_refresh_token() -> KyokuResult<Option<String>> {
-    let entry = Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .map_err(|e| KyokuError::Keyring(e.to_string()))?;
-    match entry.get_password() {
-        Ok(pw) => Ok(Some(pw)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(KyokuError::Keyring(e.to_string())),
+    match Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+        Ok(entry) => match entry.get_password() {
+            Ok(pw) => Ok(Some(pw)),
+            Err(keyring::Error::NoEntry) => Ok(read_fallback_token()),
+            Err(e) => {
+                eprintln!("[kyoku] keyring read failed, checking file fallback: {}", e);
+                Ok(read_fallback_token())
+            }
+        },
+        Err(e) => {
+            eprintln!("[kyoku] keyring unavailable, checking file fallback: {}", e);
+            Ok(read_fallback_token())
+        }
     }
 }
 
 fn delete_refresh_token() -> KyokuResult<()> {
-    let entry = Entry::new(KEYRING_SERVICE, KEYRING_USER)
-        .map_err(|e| KyokuError::Keyring(e.to_string()))?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(KyokuError::Keyring(e.to_string())),
+    if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_USER) {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(e) => {
+                eprintln!("[kyoku] keyring delete failed (continuing): {}", e);
+            }
+        }
     }
+    remove_fallback_token();
+    Ok(())
 }
 
 async fn exchange_code(code: &str, verifier: &str, client_id: &str) -> KyokuResult<TokenResponse> {
