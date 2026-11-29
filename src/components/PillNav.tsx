@@ -43,11 +43,6 @@ export function PillNav({ active, onChange, trailing }: PillNavProps) {
         >
           Kyoku
         </span>
-        <span
-          className="inline-block h-2 w-2 rounded-full"
-          style={{ background: 'var(--kyoku-accent)' }}
-          aria-hidden
-        />
       </div>
 
       <nav

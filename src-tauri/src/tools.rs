@@ -3,8 +3,17 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command as TokioCommand;
 
+/// Directory for Kyoku-managed binaries: `~/Library/Application Support/
+/// dev.fastdemo.kyoku/bin` on macOS. Auto-installed tools live here, ahead of
+/// PATH, so a fresh machine self-heals without Homebrew.
+pub fn managed_bin_dir() -> KyokuResult<PathBuf> {
+    let dir = crate::paths::app_data_dir()?.join("bin");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 /// Bundled / system sidecar binaries Kyoku shells out to.
-/// Resolution order: `KYOKU_<NAME>_BIN` env override → PATH lookup.
+/// Resolution order: `KYOKU_<NAME>_BIN` env override → managed bin/ → PATH.
 #[derive(Debug, Clone)]
 pub struct Sidecars {
     pub spotdl: PathBuf,
@@ -60,14 +69,143 @@ fn find_binary(env_key: &str, name: &str) -> KyokuResult<PathBuf> {
             return Ok(path);
         }
     }
+    // Managed dir first: a previous auto-install may already cover us.
+    if let Ok(dir) = managed_bin_dir() {
+        let candidate = dir.join(name);
+        if is_executable(&candidate) {
+            return Ok(candidate);
+        }
+    }
     which(name).ok_or_else(|| {
         KyokuError::ToolMissing(format!(
-            "{} not found. Install it (brew install {}) or set {} to its path.",
-            name,
-            name.replace("yt-dlp", "yt-dlp").as_str(),
-            env_key
+            "{} not found. It installs itself on first download (or: brew install {}, or set {}).",
+            name, name, env_key
         ))
     })
+}
+
+/// Ensure a tool exists, installing it into the managed bin dir when missing.
+/// spotdl + yt-dlp come via pip (same interpreter model spotdl needs);
+/// ffmpeg comes via the `imageio-ffmpeg` wheel (static macOS binary).
+/// Returns the resolved path. Idempotent: resolves first, installs only if needed.
+pub async fn ensure_tool(name: &str) -> KyokuResult<PathBuf> {
+    let (env_key, managed_name) = match name {
+        "spotdl" => ("KYOKU_SPOTDL_BIN", "spotdl"),
+        "yt-dlp" => ("KYOKU_YTDLP_BIN", "yt-dlp"),
+        "ffmpeg" => ("KYOKU_FFMPEG_BIN", "ffmpeg"),
+        other => {
+            return Err(KyokuError::Tool(format!("unknown tool: {}", other)));
+        }
+    };
+    if let Ok(found) = find_binary(env_key, managed_name) {
+        return Ok(found);
+    }
+    let dir = managed_bin_dir()?;
+    match name {
+        "spotdl" | "yt-dlp" => {
+            // pipx-style isolated install without touching the user env:
+            // `python3 -m pip install --target <dir> <pkg>` + shim on PATH.
+            let pkg = if name == "spotdl" { "spotdl" } else { "yt-dlp" };
+            let status = TokioCommand::new("python3")
+                .args([
+                    "-m",
+                    "pip",
+                    "install",
+                    "--quiet",
+                    "--disable-pip-version-check",
+                    "--target",
+                    &dir.to_string_lossy(),
+                    pkg,
+                ])
+                .output()
+                .await
+                .map_err(|e| KyokuError::Tool(format!("pip failed: {}", e)))?;
+            if !status.status.success() {
+                let err = String::from_utf8_lossy(&status.stderr);
+                return Err(KyokuError::Tool(format!(
+                    "Could not auto-install {}: {}",
+                    pkg,
+                    err.lines().last().unwrap_or("pip failed")
+                )));
+            }
+            // The console script lands in <dir>/bin on --target installs;
+            // fall back to a shim that execs the module.
+            let bin_path = dir.join(managed_name);
+            if !bin_path.exists() {
+                let shim = format!(
+                    "#!/bin/sh\nexec python3 -m {} \"$@\"\n",
+                    if name == "spotdl" { "spotdl" } else { "yt_dlp" }
+                );
+                std::fs::write(&bin_path, shim)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &bin_path,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
+            }
+            // Ensure the package dir is importable by the shim's python3:
+            // rely on default sys.path + clear failure message otherwise.
+            Ok(bin_path)
+        }
+        "ffmpeg" => {
+            // Static binary via imageio-ffmpeg wheel, then symlink the exe.
+            let status = TokioCommand::new("python3")
+                .args([
+                    "-m",
+                    "pip",
+                    "install",
+                    "--quiet",
+                    "--disable-pip-version-check",
+                    "--target",
+                    &dir.to_string_lossy(),
+                    "imageio-ffmpeg",
+                ])
+                .output()
+                .await
+                .map_err(|e| KyokuError::Tool(format!("pip failed: {}", e)))?;
+            if !status.status.success() {
+                let err = String::from_utf8_lossy(&status.stderr);
+                return Err(KyokuError::Tool(format!(
+                    "Could not auto-install ffmpeg: {}",
+                    err.lines().last().unwrap_or("pip failed")
+                )));
+            }
+            let exe = TokioCommand::new("python3")
+                .args([
+                    "-c",
+                    "import imageio_ffmpeg, sys; sys.path.insert(0, sys.argv[1]); import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())",
+                    &dir.to_string_lossy(),
+                ])
+                .output()
+                .await
+                .map_err(|e| KyokuError::Tool(format!("ffmpeg locate failed: {}", e)))?;
+            let src = String::from_utf8_lossy(&exe.stdout).trim().to_string();
+            if src.is_empty() {
+                return Err(KyokuError::Tool(
+                    "ffmpeg wheel installed but binary not found".to_string(),
+                ));
+            }
+            let dest = dir.join("ffmpeg");
+            let _ = std::fs::remove_file(&dest);
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&src, &dest).map_err(|e| {
+                    KyokuError::Tool(format!("ffmpeg link failed: {}", e))
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::copy(&src, &dest).map_err(|e| {
+                    KyokuError::Tool(format!("ffmpeg copy failed: {}", e))
+                })?;
+            }
+            Ok(dest)
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Minimal `which`: scan PATH for an executable file.

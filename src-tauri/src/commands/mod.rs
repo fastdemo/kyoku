@@ -201,6 +201,50 @@ async fn download_playlist_cover(
     Ok(Some("cover.jpg".to_string()))
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteResult {
+    pub removed_files: bool,
+}
+
+/// Delete a playlist from the library. `files=true` also removes its folder
+/// from disk (downloaded audio); `false` keeps files and only forgets the DB rows.
+#[tauri::command]
+pub async fn delete_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    files: bool,
+) -> KyokuResult<DeleteResult> {
+    let (dir_name, root) = {
+        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+        let row = db.find_playlist(&playlist_id)?.ok_or_else(|| {
+            crate::error::KyokuError::Spotify("Playlist not found.".to_string())
+        })?;
+        let root = db
+            .get_setting("library_root")?
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                crate::error::KyokuError::InvalidRoot(
+                    "Choose a library folder first.".to_string(),
+                )
+            })?;
+        (row.dir_name, root)
+    };
+    let mut removed_files = false;
+    if files {
+        let dir = root.join(&dir_name);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+            removed_files = true;
+        }
+    }
+    {
+        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+        db.delete_playlist(&playlist_id)?;
+    }
+    Ok(DeleteResult { removed_files })
+}
+
 // ---------- Phase 3: download queue ----------
 
 #[tauri::command]
@@ -344,16 +388,21 @@ pub fn download_tools_status() -> KyokuResult<Vec<crate::tools::ToolStatus>> {
             // Even when nothing resolves, return per-tool availability so the
             // UI can show exactly what's missing instead of a single error.
             let probe = |env_key: &str, name: &str| {
+                let from_managed = crate::tools::managed_bin_dir()
+                    .ok()
+                    .map(|d| d.join(name))
+                    .filter(|p| p.exists());
                 let from_env = std::env::var(env_key)
                     .ok()
                     .map(std::path::PathBuf::from)
                     .filter(|p| p.exists());
+                let found_env = from_managed.or(from_env);
                 let on_path = std::env::split_paths(
                     &std::env::var_os("PATH").unwrap_or_default(),
                 )
                 .map(|dir| dir.join(name))
                 .find(|p| p.is_file());
-                let found = from_env.or(on_path);
+                let found = found_env.or(on_path);
                 crate::tools::ToolStatus {
                     name: name.to_string(),
                     path: found

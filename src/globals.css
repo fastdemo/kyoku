@@ -43,15 +43,15 @@ body {
 }
 
 /* Overlay scrollbars: float above content, never reserve layout space or
-   push content left. Half-weight (~4px) thumb in the theme accent. */
+   push content left. Half-weight (~2px) thumb in muted ink. */
 html {
   scrollbar-width: thin;
-  scrollbar-color: var(--kyoku-accent) transparent;
+  scrollbar-color: var(--kyoku-muted) transparent;
 }
 
 ::-webkit-scrollbar {
-  width: 4px;
-  height: 4px;
+  width: 2px;
+  height: 2px;
 }
 
 ::-webkit-scrollbar-track {
@@ -59,12 +59,12 @@ html {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--kyoku-accent) 55%, transparent);
+  background: color-mix(in srgb, var(--kyoku-ink) 30%, transparent);
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--kyoku-accent);
+  background: color-mix(in srgb, var(--kyoku-ink) 55%, transparent);
 }
 
 ::-webkit-scrollbar-corner {

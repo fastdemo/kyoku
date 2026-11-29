@@ -126,6 +126,7 @@ interface KyokuState {
   toggleTheme: () => void
   refresh: () => Promise<void>
   chooseRoot: (path: string) => Promise<void>
+  deletePlaylist: (playlistId: string, files: boolean) => Promise<void>
   previewPlaylist: (input: string) => Promise<PreviewResult>
   importPlaylist: (input: string, dirName?: string) => Promise<ImportResult>
   playlistDetail: (playlistId: string) => Promise<PlaylistDetail | null>
@@ -218,6 +219,17 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
       set({ settings, overview, error: null })
     } catch (err) {
       set({ error: friendlyError(err) })
+    }
+  },
+
+  deletePlaylist: async (playlistId, files) => {
+    try {
+      await invoke('delete_playlist', { playlistId, files })
+      await get().refresh()
+    } catch (err) {
+      const message = friendlyError(err)
+      set({ error: message })
+      throw new Error(message)
     }
   },
 

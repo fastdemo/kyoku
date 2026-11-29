@@ -230,6 +230,15 @@ impl Database {
         })
     }
 
+    /// Hard-delete a playlist row (tracks cascade via FK). Files on disk
+    /// are handled by the caller per the user's delete-files choice.
+    pub fn delete_playlist(&self, id: &str) -> KyokuResult<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM playlists WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
     pub fn find_playlist(&self, id: &str) -> KyokuResult<Option<PlaylistRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, spotify_id, name, dir_name, cover_path FROM playlists WHERE id = ?1",

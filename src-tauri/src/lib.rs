@@ -13,6 +13,7 @@ mod tools;
 use commands::download_cancel;
 use commands::download_queue_state;
 use commands::download_retry_failed;
+use commands::delete_playlist;
 use commands::download_start;
 use commands::resync_playlist;
 use commands::download_tools_status;
@@ -47,6 +48,7 @@ pub fn run() {
             preview_spotify_playlist,
             set_library_root,
             set_setting,
+            delete_playlist,
             download_start,
             resync_playlist,
             download_cancel,

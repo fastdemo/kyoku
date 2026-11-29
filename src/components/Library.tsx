@@ -1,4 +1,4 @@
-import { Check, ChevronLeft, Disc3, FolderInput, Link2, ListMusic, Loader2 } from 'lucide-react'
+import { Check, ChevronLeft, Disc3, FolderInput, Link2, ListMusic, Loader2, Trash2, X } from 'lucide-react'
 import { useState } from 'react'
 import { useKyoku, type ImportResult, type PlaylistDetail, type PreviewResult } from '../store'
 import { displayStyle, MOTION } from '../theme'
@@ -178,19 +178,125 @@ function ImportBox({ onImported }: { onImported: (detail: PlaylistDetail) => voi
   )
 }
 
+function DeleteButton({
+  playlistId,
+  playlistName,
+  onDeleted,
+  compact,
+}: {
+  playlistId: string
+  playlistName: string
+  onDeleted: () => void
+  compact?: boolean
+}) {
+  const deletePlaylist = useKyoku((s) => s.deletePlaylist)
+  const [confirming, setConfirming] = useState(false)
+  const [withFiles, setWithFiles] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [problem, setProblem] = useState<string | null>(null)
+
+  async function run() {
+    if (busy) return
+    setBusy(true)
+    setProblem(null)
+    try {
+      await deletePlaylist(playlistId, withFiles)
+      onDeleted()
+    } catch (err) {
+      setProblem(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+      setConfirming(false)
+    }
+  }
+
+  if (!confirming) {
+    return (
+      <button
+        onClick={(e) => {
+          e.stopPropagation()
+          setConfirming(true)
+        }}
+        aria-label={`Delete ${playlistName}`}
+        title={`Delete ${playlistName}`}
+        className={`grid place-items-center rounded-full border transition-all duration-150 hover:scale-105 active:scale-95 ${
+          compact ? 'h-7 w-7' : 'h-8 w-8'
+        }`}
+        style={{
+          borderColor: 'color-mix(in srgb, var(--kyoku-ink) 14%, transparent)',
+          background: 'var(--kyoku-raised)',
+          color: 'var(--kyoku-muted)',
+        }}
+      >
+        <Trash2 size={compact ? 13 : 14} strokeWidth={1.8} />
+      </button>
+    )
+  }
+
+  return (
+    <span
+      onClick={(e) => e.stopPropagation()}
+      className="flex items-center gap-1.5 rounded-full border px-2 py-1 text-[11px]"
+      style={{
+        borderColor: 'color-mix(in srgb, var(--kyoku-accent) 40%, transparent)',
+        background: 'var(--kyoku-raised)',
+        color: 'var(--kyoku-ink)',
+      }}
+    >
+      <label className="flex cursor-pointer items-center gap-1" title="Also delete downloaded files">
+        <input
+          type="checkbox"
+          checked={withFiles}
+          onChange={(e) => setWithFiles(e.target.checked)}
+          className="h-3 w-3 accent-[#ff375f]"
+        />
+        files
+      </label>
+      <button
+        onClick={() => void run()}
+        disabled={busy}
+        className="rounded-full px-2 py-0.5 font-semibold text-white disabled:opacity-60"
+        style={{ background: 'var(--kyoku-accent)' }}
+      >
+        {busy ? '…' : 'Delete'}
+      </button>
+      <button
+        onClick={() => setConfirming(false)}
+        aria-label="Cancel delete"
+        className="grid h-5 w-5 place-items-center rounded-full transition-opacity hover:opacity-70"
+        style={{ color: 'var(--kyoku-muted)' }}
+      >
+        <X size={12} strokeWidth={2} />
+      </button>
+      {problem && (
+        <span className="max-w-[140px] truncate" style={{ color: 'var(--kyoku-accent)' }} title={problem}>
+          {problem}
+        </span>
+      )}
+    </span>
+  )
+}
+
 function TrackList({ detail, onBack }: { detail: PlaylistDetail; onBack: () => void }) {
   const active = detail.tracks.filter((t) => !t.removedUpstream)
   const removed = detail.tracks.filter((t) => t.removedUpstream)
   return (
     <div>
-      <button
-        onClick={onBack}
-        className="flex items-center gap-1 text-sm transition-opacity hover:opacity-70"
-        style={{ color: 'var(--kyoku-muted)' }}
-      >
-        <ChevronLeft size={16} strokeWidth={1.8} />
-        Library
-      </button>
+      <div className="flex items-center justify-between gap-3">
+        <button
+          onClick={onBack}
+          className="flex items-center gap-1 text-sm transition-opacity hover:opacity-70"
+          style={{ color: 'var(--kyoku-muted)' }}
+        >
+          <ChevronLeft size={16} strokeWidth={1.8} />
+          Library
+        </button>
+        <DeleteButton
+          playlistId={detail.id}
+          playlistName={detail.name}
+          onDeleted={onBack}
+        />
+      </div>
       <h1 className="mt-2" style={{ ...displayStyle(800), fontSize: 34 }}>
         {detail.name}
       </h1>
@@ -335,9 +441,20 @@ export function Library() {
                 }}
               >
                 <div
-                  className="grid aspect-square place-items-center overflow-hidden rounded-xl"
+                  className="group/cover relative grid aspect-square place-items-center overflow-hidden rounded-xl"
                   style={{ background: 'var(--kyoku-accent-soft)' }}
                 >
+                  <span
+                    className="absolute top-2 right-2 z-10 opacity-0 transition-opacity duration-150 group-hover/cover:opacity-100"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <DeleteButton
+                      playlistId={p.id}
+                      playlistName={p.name}
+                      onDeleted={() => {}}
+                      compact
+                    />
+                  </span>
                   {p.coverPath ? (
                     <img
                       src={p.coverPath}

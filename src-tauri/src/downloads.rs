@@ -66,6 +66,29 @@ impl DownloadEngine {
         f(&db)
     }
 
+    fn emit_download_error(&self, msg: &str) {
+        let _ = self.app.emit("download-error", msg.to_string());
+    }
+
+    /// Resolve sidecars, auto-installing spotdl/yt-dlp/ffmpeg into the
+    /// managed bin dir when absent. Progress goes to the queue event so the
+    /// UI shows "installing spotdl…" instead of a bare failure.
+    async fn ensure_sidecars(&self) -> KyokuResult<Sidecars> {
+        for tool in ["spotdl", "yt-dlp", "ffmpeg"] {
+            if crate::tools::Sidecars::resolve().is_ok() {
+                break;
+            }
+            self.emit_download_error(&format!("Installing {} (first run)…", tool));
+            if let Err(e) = crate::tools::ensure_tool(tool).await {
+                return Err(KyokuError::Tool(format!(
+                    "Auto-install of {} failed: {}. Install it manually: brew install {}",
+                    tool, e, tool
+                )));
+            }
+        }
+        Sidecars::resolve()
+    }
+
     fn emit_state(&self, current: Option<QueueTrack>) {
         let counts = self.with_db(|db| db.job_counts()).ok();
         if let Some(counts) = counts {
@@ -117,8 +140,9 @@ impl DownloadEngine {
     }
 
     async fn pump(&self) {
-        // Fail fast with a loud state event when tools are missing.
-        let sidecars = match Sidecars::resolve() {
+        // Auto-install missing tools, then resolve. Emits progress so the
+        // Sync Center narrates instead of failing with "not found".
+        let sidecars = match self.ensure_sidecars().await {
             Ok(s) => s,
             Err(e) => {
                 let _ = self.app.emit("download-error", e.to_string());
