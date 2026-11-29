@@ -69,6 +69,22 @@ export interface ImportResult {
   total: number
 }
 
+export interface SyncResult {
+  playlistId: string
+  name: string
+  added: number
+  reactivated: number
+  removed: number
+  total: number
+}
+
+export interface SyncRunState {
+  running: boolean
+  done: number
+  total: number
+  lastMessage: string | null
+}
+
 export interface QueueTrack {
   id: string
   playlistId: string
@@ -117,6 +133,9 @@ interface KyokuState {
   cancelDownloads: () => Promise<void>
   retryFailed: (playlistId?: string) => Promise<number>
   subscribeQueue: () => Promise<() => void>
+  syncState: SyncRunState
+  resyncPlaylist: (playlistId: string) => Promise<SyncResult>
+  resyncAll: () => Promise<void>
 }
 
 function friendlyError(err: unknown): string {
@@ -159,6 +178,7 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
   queue: null,
   downloadError: null,
   error: null,
+  syncState: { running: false, done: 0, total: 0, lastMessage: null },
 
   boot: async () => {
     try {
@@ -266,6 +286,64 @@ export const useKyoku = create<KyokuState>()((set, get) => ({
       set({ error: message })
       throw new Error(message)
     }
+  },
+
+  resyncPlaylist: async (playlistId) => {
+    try {
+      const result = await invoke<SyncResult>('resync_playlist', { playlistId })
+      await get().refresh()
+      return result
+    } catch (err) {
+      const message = friendlyError(err)
+      set({ error: message })
+      throw new Error(message)
+    }
+  },
+
+  resyncAll: async () => {
+    const { overview, settings } = get()
+    if (!settings?.autoSyncEnabled) {
+      set({
+        syncState: {
+          running: false,
+          done: 0,
+          total: 0,
+          lastMessage: 'Auto-sync is off — enable it in Settings first.',
+        },
+      })
+      return
+    }
+    const ids = (overview?.playlists ?? []).map((p) => p.id)
+    set({ syncState: { running: true, done: 0, total: ids.length, lastMessage: null }, error: null })
+    let done = 0
+    for (const id of ids) {
+      try {
+        const r = await invoke<SyncResult>('resync_playlist', { playlistId: id })
+        done += 1
+        set({
+          syncState: {
+            running: true,
+            done,
+            total: ids.length,
+            lastMessage: `${r.name}: +${r.added} ~${r.reactivated} -${r.removed} (${r.total})`,
+          },
+        })
+      } catch (err) {
+        done += 1
+        set({
+          syncState: {
+            running: true,
+            done,
+            total: ids.length,
+            lastMessage: `Sync failed for one playlist: ${friendlyError(err)}`,
+          },
+        })
+      }
+    }
+    await get().refresh()
+    set((s) => ({
+      syncState: { running: false, done, total: ids.length, lastMessage: s.syncState.lastMessage },
+    }))
   },
 
   subscribeQueue: async () => {

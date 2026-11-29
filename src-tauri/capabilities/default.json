@@ -1,7 +1,9 @@
 {
   "identifier": "tauri-cap",
   "description": "Capabilities for Kyoku",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "dialog:allow-open",

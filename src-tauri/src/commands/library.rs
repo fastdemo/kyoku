@@ -38,13 +38,13 @@ pub fn get_library_overview(state: State<AppState>) -> KyokuResult<LibraryOvervi
                 .playlist_track_totals(&row.id)
                 .unwrap_or((0, 0));
             PlaylistSummary {
-                id: row.id,
+                id: row.id.clone(),
                 spotify_id: row.spotify_id,
                 name: row.name,
-                dir_name: row.dir_name,
+                dir_name: row.dir_name.clone(),
                 track_count: total,
                 downloaded_count: done,
-                cover_path: row.cover_path,
+                cover_path: cover_url(root.as_deref(), &row.dir_name, row.cover_path),
             }
         })
         .collect();
@@ -56,6 +56,34 @@ pub fn get_library_overview(state: State<AppState>) -> KyokuResult<LibraryOvervi
         downloaded_count,
         playlists,
     })
+}
+
+/// Turn a stored relative cover path into a data URL the <img> tag can
+/// render with zero extra permissions (no asset protocol, no new scopes).
+fn cover_url(root: Option<&str>, dir_name: &str, rel: Option<String>) -> Option<String> {
+    let rel = rel?;
+    let root = root?;
+    let abs = std::path::Path::new(root).join(dir_name).join(&rel);
+    let bytes = std::fs::read(&abs).ok()?;
+    if bytes.len() < 1024 {
+        return None;
+    }
+    let mime = match abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    };
+    use base64::Engine;
+    Some(format!(
+        "data:{};base64,{}",
+        mime,
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    ))
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -40,7 +40,7 @@ export default function App() {
   return (
     <div className="flex h-full flex-col">
       <PillNav active={tab} onChange={setTab} trailing={<ThemeToggle />} />
-      <main className="flex-1 overflow-y-auto">
+      <main className="flex-1 overflow-y-auto [scrollbar-gutter:stable]">
         {needsOnboarding ? (
           <Onboarding />
         ) : tab === 'library' ? (

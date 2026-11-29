@@ -41,3 +41,32 @@ body {
   background: var(--kyoku-accent);
   color: #fff;
 }
+
+/* Overlay scrollbars: float above content, never reserve layout space or
+   push content left. Half-weight (~4px) thumb in the theme accent. */
+html {
+  scrollbar-width: thin;
+  scrollbar-color: var(--kyoku-accent) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--kyoku-accent) 55%, transparent);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--kyoku-accent);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}

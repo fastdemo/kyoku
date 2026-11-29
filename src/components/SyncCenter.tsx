@@ -4,11 +4,12 @@ import {
   Loader2,
   OctagonAlert,
   Play,
+  RefreshCw,
   RotateCcw,
   Square,
   Wrench,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { useKyoku, type ToolStatus } from '../store'
 import { displayStyle, MOTION } from '../theme'
@@ -24,6 +25,117 @@ function Card({ children }: { children: React.ReactNode }) {
     >
       {children}
     </div>
+  )
+}
+
+function timeAgo(iso: string | null): string {
+  if (!iso) return 'never'
+  const then = Date.parse(iso)
+  if (Number.isNaN(then)) return 'never'
+  const mins = Math.max(0, Math.round((Date.now() - then) / 60000))
+  if (mins < 1) return 'just now'
+  if (mins < 60) return `${mins}m ago`
+  const hrs = Math.round(mins / 60)
+  if (hrs < 24) return `${hrs}h ago`
+  return `${Math.round(hrs / 24)}d ago`
+}
+
+function AutoSyncCard() {
+  const settings = useKyoku((s) => s.settings)
+  const syncState = useKyoku((s) => s.syncState)
+  const resyncAll = useKyoku((s) => s.resyncAll)
+  const refresh = useKyoku((s) => s.refresh)
+  const [lastSync, setLastSync] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem('kyoku:last-sync')
+    } catch {
+      return null
+    }
+  })
+  const timer = useRef<number | null>(null)
+
+  // Persist last-sync whenever a run finishes.
+  useEffect(() => {
+    if (!syncState.running && syncState.done > 0) {
+      const now = new Date().toISOString()
+      setLastSync(now)
+      try {
+        localStorage.setItem('kyoku:last-sync', now)
+      } catch {
+        /* ignore */
+      }
+      void refresh()
+    }
+  }, [syncState.running, syncState.done, refresh])
+
+  // Periodic timer: enabled + interval from Settings.
+  useEffect(() => {
+    if (timer.current) {
+      window.clearInterval(timer.current)
+      timer.current = null
+    }
+    if (!settings?.autoSyncEnabled) return
+    const mins = Math.max(5, settings.autoSyncIntervalMinutes || 30)
+    timer.current = window.setInterval(
+      () => {
+        void resyncAll()
+      },
+      mins * 60 * 1000,
+    )
+    return () => {
+      if (timer.current) window.clearInterval(timer.current)
+    }
+  }, [settings?.autoSyncEnabled, settings?.autoSyncIntervalMinutes, resyncAll])
+
+  const pct =
+    syncState.total > 0 ? Math.round((syncState.done / syncState.total) * 100) : 0
+
+  return (
+    <Card>
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <span
+            className="grid h-11 w-11 place-items-center rounded-2xl"
+            style={{ background: 'var(--kyoku-accent-soft)' }}
+          >
+            {syncState.running ? (
+              <Loader2 size={20} className="animate-spin" style={{ color: 'var(--kyoku-accent)' }} />
+            ) : (
+              <RefreshCw size={20} style={{ color: 'var(--kyoku-accent)' }} strokeWidth={1.8} />
+            )}
+          </span>
+          <div>
+            <p style={{ ...displayStyle(700), fontSize: 17 }}>Auto-sync</p>
+            <p className="text-xs" style={{ color: 'var(--kyoku-muted)' }}>
+              {settings?.autoSyncEnabled
+                ? `every ${settings.autoSyncIntervalMinutes} min · last: ${timeAgo(lastSync)}`
+                : 'off — enable in Settings'}
+              {syncState.lastMessage ? ` · ${syncState.lastMessage}` : ''}
+            </p>
+          </div>
+        </div>
+        <button
+          onClick={() => void resyncAll()}
+          disabled={syncState.running}
+          className="flex shrink-0 items-center gap-1.5 rounded-full px-5 py-2.5 text-sm font-semibold text-white transition-transform duration-150 hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50"
+          style={{ background: 'var(--kyoku-accent)', transitionDuration: `${MOTION.duration}s` }}
+        >
+          <RefreshCw size={14} strokeWidth={2} className={syncState.running ? 'animate-spin' : ''} />
+          {syncState.running ? `Syncing ${syncState.done}/${syncState.total}` : 'Sync now'}
+        </button>
+      </div>
+      {syncState.running && syncState.total > 0 && (
+        <div
+          className="mt-3 h-1 overflow-hidden rounded-full"
+          style={{ background: 'color-mix(in srgb, var(--kyoku-ink) 10%, transparent)' }}
+        >
+          <div
+            className="h-full rounded-full transition-all duration-300"
+            style={{ width: `${pct}%`, background: 'var(--kyoku-accent)' }}
+          />
+        </div>
+      )}
+    </Card>
   )
 }
 
@@ -305,6 +417,7 @@ export function SyncCenter() {
       )}
 
       <div className="mt-6 flex flex-col gap-4">
+        <AutoSyncCard />
         <QueueHeader />
         <NeedsAttention />
         <ToolsCard />
@@ -314,8 +427,9 @@ export function SyncCenter() {
         className="mt-6 text-xs leading-relaxed"
         style={{ color: 'var(--kyoku-muted)' }}
       >
-        Auto-sync checks every {settings?.autoSyncIntervalMinutes ?? 30} min once the
-        daemon lands (Phase 6). Apple Music export with duplicate checks is Phase 7.
+        Auto-sync re-fetches every imported Spotify playlist on a timer (public
+        metadata, no login). New tracks queue for download; removed ones are
+        flagged, never deleted. Apple Music export with duplicate checks is Phase 7.
         Downloads are {settings ? `${settings.format} (${settings.bitrate})` : 'FLAC (lossless)'}.
       </p>
     </div>

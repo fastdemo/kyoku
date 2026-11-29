@@ -94,35 +94,66 @@ pub async fn import_spotify_playlist(
     let playlist_id = spotify::parse_playlist_id(&input)?;
     let fetched: FetchedPlaylist = spotify::fetch_playlist(&playlist_id).await?;
 
-    let db_guard = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
-    let root = db_guard
-        .get_setting("library_root")?
-        .ok_or_else(|| {
-            crate::error::KyokuError::InvalidRoot("Choose a library folder first.".to_string())
-        })?;
-    let root = PathBuf::from(root);
+    let (root, dir_name, existing_row): (PathBuf, String, Option<(String,)>) = {
+        let db_guard = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+        let root = db_guard
+            .get_setting("library_root")?
+            .ok_or_else(|| {
+                crate::error::KyokuError::InvalidRoot("Choose a library folder first.".to_string())
+            })?;
+        let root = PathBuf::from(root);
 
-    let wanted = dir_name.unwrap_or_default();
-    let base = if wanted.trim().is_empty() {
-        sanitize_filename::sanitize(fetched.name.trim())
-    } else {
-        sanitize_filename::sanitize(wanted.trim())
+        let wanted = dir_name.unwrap_or_default();
+        let base = if wanted.trim().is_empty() {
+            sanitize_filename::sanitize(fetched.name.trim())
+        } else {
+            sanitize_filename::sanitize(wanted.trim())
+        };
+        let dir_name = unique_dir_name(&db_guard, &base)?;
+        std::fs::create_dir_all(root.join(&dir_name))?;
+        let existing = db_guard
+            .find_playlist_by_spotify_id(&fetched.spotify_id)?
+            .map(|row| row.id);
+        (root, dir_name, existing.map(|id| (id,)))
     };
-    let dir_name = unique_dir_name(&db_guard, &base)?;
-    std::fs::create_dir_all(root.join(&dir_name))?;
+
+    // Artwork (network, lock-free): persist the fetched cover into the folder.
+    let cover_rel: Option<String> = match download_playlist_cover(
+        &root.join(&dir_name),
+        &fetched.cover_url,
+    )
+    .await
+    {
+        Ok(rel) => rel,
+        Err(e) => {
+            eprintln!("[kyoku] cover fetch skipped: {}", e);
+            None
+        }
+    };
 
     // If re-importing the same Spotify playlist, reuse its row instead of duplicating.
-    let playlist_row_id = if let Some(existing) =
-        db_guard.find_playlist_by_spotify_id(&fetched.spotify_id)?
-    {
-        db_guard.update_playlist_meta(&existing.id, &fetched.name, &fetched.snapshot_id)?;
-        existing.id
-    } else {
-        db_guard.insert_playlist(&fetched.spotify_id, &fetched.name, &dir_name)?
-    };
+    let (playlist_row_id, diff, total) = {
+        let db_guard = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+        let playlist_row_id = if let Some((existing_id,)) = existing_row {
+            db_guard.update_playlist_meta(&existing_id, &fetched.name, &fetched.snapshot_id)?;
+            if let Some(rel) = cover_rel.as_deref() {
+                // New fetch wins; keep the on-disk file fresh.
+                let _ = db_guard.set_playlist_cover(&existing_id, rel);
+            }
+            existing_id
+        } else {
+            db_guard.insert_playlist(
+                &fetched.spotify_id,
+                &fetched.name,
+                &dir_name,
+                cover_rel.as_deref(),
+            )?
+        };
 
-    let diff = db_guard.sync_playlist_tracks(&playlist_row_id, &fetched.tracks)?;
-    let total = db_guard.playlist_track_totals(&playlist_row_id)?.0;
+        let diff = db_guard.sync_playlist_tracks(&playlist_row_id, &fetched.tracks)?;
+        let total = db_guard.playlist_track_totals(&playlist_row_id)?.0;
+        (playlist_row_id, diff, total)
+    };
 
     Ok(ImportResult {
         playlist_id: playlist_row_id,
@@ -132,6 +163,42 @@ pub async fn import_spotify_playlist(
         removed: diff.removed,
         total,
     })
+}
+
+/// Fetch a playlist cover into `<dir>/cover.jpg` (or keep the existing one
+/// when the fetch yields nothing new). Returns the path RELATIVE to the
+/// library root so the frontend can serve it via the local-file protocol.
+async fn download_playlist_cover(
+    playlist_dir: &std::path::Path,
+    cover_url: &Option<String>,
+) -> KyokuResult<Option<String>> {
+    let Some(url) = cover_url.as_deref().filter(|u| !u.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let dest = playlist_dir.join("cover.jpg");
+    if dest.exists() {
+        // Already have art and the upstream URL is unchanged-hash-agnostic:
+        // re-download only when missing. Cheap + offline-friendly.
+        return Ok(Some("cover.jpg".to_string()));
+    }
+    let bytes = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0")
+        .build()
+        .map_err(|e| crate::error::KyokuError::Spotify(e.to_string()))?
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| crate::error::KyokuError::Spotify(format!("cover fetch: {}", e)))?
+        .bytes()
+        .await
+        .map_err(|e| crate::error::KyokuError::Spotify(format!("cover read: {}", e)))?;
+    if bytes.len() < 1024 {
+        return Err(crate::error::KyokuError::Spotify(
+            "cover too small, skipping".to_string(),
+        ));
+    }
+    std::fs::write(&dest, &bytes)?;
+    Ok(Some("cover.jpg".to_string()))
 }
 
 // ---------- Phase 3: download queue ----------
@@ -148,6 +215,80 @@ pub async fn download_start(app: tauri::AppHandle) -> KyokuResult<crate::downloa
 pub async fn download_cancel(app: tauri::AppHandle) -> KyokuResult<crate::downloads::QueueState> {
     crate::downloads::engine_for(&app).request_cancel();
     download_queue_state(app).await
+}
+
+/// Periodic re-sync for ONE playlist: re-fetch public metadata, diff tracks,
+/// refresh cover. Returns the same shape as import so the UI can reuse it.
+/// Never deletes files; removed-upstream tracks are only flagged.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResult {
+    pub playlist_id: String,
+    pub name: String,
+    pub added: i64,
+    pub reactivated: i64,
+    pub removed: i64,
+    pub total: i64,
+}
+
+#[tauri::command]
+pub async fn resync_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+) -> KyokuResult<SyncResult> {
+    let (spotify_id, dir_name) = {
+        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+        let Some(row) = db.find_playlist(&playlist_id)? else {
+            return Err(crate::error::KyokuError::Spotify(
+                "Playlist not found.".to_string(),
+            ));
+        };
+        let Some(sid) = row.spotify_id.clone() else {
+            return Err(crate::error::KyokuError::Spotify(
+                "Only Spotify playlists can be re-synced.".to_string(),
+            ));
+        };
+        (sid, row.dir_name)
+    };
+
+    let fetched: FetchedPlaylist = spotify::fetch_playlist(&spotify_id).await?;
+
+    let root: PathBuf = {
+        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+        db.get_setting("library_root")?
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                crate::error::KyokuError::InvalidRoot(
+                    "Choose a library folder first.".to_string(),
+                )
+            })?
+    };
+    std::fs::create_dir_all(root.join(&dir_name))?;
+
+    let cover_rel = match download_playlist_cover(&root.join(&dir_name), &fetched.cover_url).await
+    {
+        Ok(rel) => rel,
+        Err(e) => {
+            eprintln!("[kyoku] re-sync cover skipped: {}", e);
+            None
+        }
+    };
+
+    let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
+    db.update_playlist_meta(&playlist_id, &fetched.name, &fetched.snapshot_id)?;
+    if let Some(rel) = cover_rel.as_deref() {
+        let _ = db.set_playlist_cover(&playlist_id, rel);
+    }
+    let diff = db.sync_playlist_tracks(&playlist_id, &fetched.tracks)?;
+    let total = db.playlist_track_totals(&playlist_id)?.0;
+    Ok(SyncResult {
+        playlist_id,
+        name: fetched.name,
+        added: diff.added,
+        reactivated: diff.reactivated,
+        removed: diff.removed,
+        total,
+    })
 }
 
 /// Snapshot of the queue without starting anything.

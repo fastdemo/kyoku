@@ -338,7 +338,16 @@ export function Library() {
                   className="grid aspect-square place-items-center overflow-hidden rounded-xl"
                   style={{ background: 'var(--kyoku-accent-soft)' }}
                 >
-                  <Disc3 size={28} style={{ color: 'var(--kyoku-accent)' }} strokeWidth={1.5} />
+                  {p.coverPath ? (
+                    <img
+                      src={p.coverPath}
+                      alt=""
+                      className="h-full w-full object-cover"
+                      loading="lazy"
+                    />
+                  ) : (
+                    <Disc3 size={28} style={{ color: 'var(--kyoku-accent)' }} strokeWidth={1.5} />
+                  )}
                 </div>
                 <p className="mt-3 truncate text-sm font-semibold">{p.name}</p>
                 <p className="text-xs" style={{ color: 'var(--kyoku-muted)' }}>

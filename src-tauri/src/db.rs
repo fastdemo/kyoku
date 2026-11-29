@@ -174,6 +174,21 @@ impl Database {
         Ok((total, done))
     }
 
+    /// Playlists that came from Spotify (have a spotify_id) — the only
+    /// ones the periodic re-sync may touch.
+    pub fn syncable_playlists(&self) -> KyokuResult<Vec<PlaylistRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, spotify_id, name, dir_name, cover_path FROM playlists
+             WHERE spotify_id IS NOT NULL ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([], Self::row_from)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn playlist_track_totals(&self, playlist_id: &str) -> KyokuResult<(i64, i64)> {
         let total: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM tracks WHERE playlist_id = ?1 AND removed_upstream = 0",
@@ -245,15 +260,25 @@ impl Database {
         spotify_id: &str,
         name: &str,
         dir_name: &str,
+        cover_path: Option<&str>,
     ) -> KyokuResult<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Self::now_iso();
         self.conn.execute(
-            "INSERT INTO playlists(id, spotify_id, name, dir_name, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![id, spotify_id, name, dir_name, now],
+            "INSERT INTO playlists(id, spotify_id, name, dir_name, cover_path, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![id, spotify_id, name, dir_name, cover_path, now],
         )?;
         Ok(id)
+    }
+
+    pub fn set_playlist_cover(&self, id: &str, cover_path: &str) -> KyokuResult<()> {
+        let now = Self::now_iso();
+        self.conn.execute(
+            "UPDATE playlists SET cover_path = ?1, updated_at = ?2 WHERE id = ?3",
+            params![cover_path, now, id],
+        )?;
+        Ok(())
     }
 
     pub fn update_playlist_meta(
