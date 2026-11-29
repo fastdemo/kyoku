@@ -1,4 +1,4 @@
-use crate::spotify::{disconnect, login_flow, resolve_client_id, FetchedPlaylist};
+use crate::spotify::FetchedPlaylist;
 use crate::{db::Database, error::KyokuResult, spotify, AppState};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -7,135 +7,10 @@ use tauri::{Manager, State};
 pub mod library;
 pub mod settings;
 
-pub use library::{get_library_overview, get_playlist_detail, PlaylistDetail, PlaylistSummary};
-pub use settings::{get_settings, set_library_root, set_setting, AppSettings};
+pub use library::{get_library_overview, get_playlist_detail};
+pub use settings::{get_settings, set_library_root, set_setting};
 
-// ---------- Spotify auth ----------
-
-/// Read the Client ID from settings (SQLite) — the only stored source.
-/// Env var remains as a dev fallback inside `resolve_client_id`.
-fn configured_id(state: &State<'_, AppState>) -> KyokuResult<Option<String>> {
-    let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
-    Ok(db.get_setting("spotify_client_id")?)
-}
-
-/// One-shot PKCE login: opens the browser, waits for the loopback redirect,
-/// exchanges the code, persists the refresh token, returns connection status.
-#[tauri::command]
-pub async fn spotify_login(app: tauri::AppHandle) -> KyokuResult<spotify::SpotifyStatus> {
-    // Client ID read WITHOUT holding the DB mutex across the 3-minute login:
-    // snapshot the value, drop the lock, then run the browser flow lock-free.
-    let configured: Option<String> = {
-        let state = app.state::<AppState>();
-        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
-        db.get_setting("spotify_client_id")?
-    };
-    login_flow(app, configured).await
-}
-
-#[tauri::command]
-pub async fn spotify_status(app: tauri::AppHandle) -> KyokuResult<spotify::SpotifyStatus> {
-    let configured: Option<String> = {
-        let state = app.state::<AppState>();
-        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
-        db.get_setting("spotify_client_id")?
-    };
-    let client_id = resolve_client_id(configured)?;
-    spotify::status(&client_id).await
-}
-
-#[tauri::command]
-pub async fn disconnect_spotify(app: tauri::AppHandle) -> KyokuResult<spotify::SpotifyStatus> {
-    disconnect().await?;
-    let configured: Option<String> = {
-        let state = app.state::<AppState>();
-        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
-        db.get_setting("spotify_client_id")?
-    };
-    let client_id = resolve_client_id(configured)?;
-    spotify::status(&client_id).await
-}
-
-/// Save the Spotify Client ID to settings (SQLite). The Client ID is not a
-/// secret — it appears in plain sight in every Spotify login URL — so it
-/// lives next to the other settings, never in the repo, never in keychain.
-#[tauri::command]
-pub fn set_spotify_client_id(
-    state: State<'_, AppState>,
-    client_id: String,
-) -> KyokuResult<bool> {
-    let normalized = spotify::normalize_client_id(&client_id)?;
-    let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
-    db.set_setting("spotify_client_id", &normalized)?;
-    // Verify the write read back before reporting success — no silent saves.
-    let saved = db
-        .get_setting("spotify_client_id")?
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    if !saved {
-        return Err(crate::error::KyokuError::Spotify(
-            "Could not save the Client ID. Try again.".to_string(),
-        ));
-    }
-    Ok(true)
-}
-
-/// Manual login step 1: open Spotify without the loopback server.
-#[tauri::command]
-pub async fn spotify_manual_start(
-    app: tauri::AppHandle,
-) -> KyokuResult<spotify::AuthUrl> {
-    let configured: Option<String> = {
-        let state = app.state::<AppState>();
-        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
-        db.get_setting("spotify_client_id")?
-    };
-    spotify::manual_start(configured)
-}
-
-/// Manual login step 2: finish using the URL the user pasted from the
-/// browser address bar (or the `code=…&state=…` part of it).
-#[tauri::command]
-pub async fn spotify_manual_finish(
-    app: tauri::AppHandle,
-    pasted: String,
-) -> KyokuResult<spotify::SpotifyStatus> {
-    let configured: Option<String> = {
-        let state = app.state::<AppState>();
-        let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
-        db.get_setting("spotify_client_id")?
-    };
-    spotify::manual_finish(&app, configured, pasted).await
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientIdState {
-    pub saved: bool,
-    pub hint: String,
-}
-
-/// Is a Spotify Client ID stored (or provided via env)? `hint` shows the
-/// last 4 characters so the user can confirm which ID is active.
-#[tauri::command]
-pub fn spotify_client_id_state(
-    state: State<'_, AppState>,
-) -> KyokuResult<ClientIdState> {
-    let configured = configured_id(&state)?;
-    match resolve_client_id(configured) {
-        Ok(id) => {
-            let tail: String = id.chars().rev().take(4).collect::<String>().chars().rev().collect();
-            Ok(ClientIdState {
-                saved: true,
-                hint: format!("…{}", tail),
-            })
-        }
-        Err(_) => Ok(ClientIdState {
-            saved: false,
-            hint: String::new(),
-        }),
-    }
-}
+// ---------- Public import (no login) ----------
 
 // ---------- Playlist import ----------
 
@@ -180,9 +55,8 @@ pub async fn preview_spotify_playlist(
     state: State<'_, AppState>,
     input: String,
 ) -> KyokuResult<PreviewResult> {
-    let configured = configured_id(&state)?;
     let playlist_id = spotify::parse_playlist_id(&input)?;
-    let fetched: FetchedPlaylist = spotify::fetch_playlist(configured, &playlist_id).await?;
+    let fetched: FetchedPlaylist = spotify::fetch_playlist(&playlist_id).await?;
     let db = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
     let existing = db.find_playlist_by_spotify_id(&fetched.spotify_id)?;
     let sanitized = sanitize_filename::sanitize(fetched.name.trim());
@@ -217,9 +91,8 @@ pub async fn import_spotify_playlist(
     input: String,
     dir_name: Option<String>,
 ) -> KyokuResult<ImportResult> {
-    let configured = configured_id(&state)?;
     let playlist_id = spotify::parse_playlist_id(&input)?;
-    let fetched: FetchedPlaylist = spotify::fetch_playlist(configured, &playlist_id).await?;
+    let fetched: FetchedPlaylist = spotify::fetch_playlist(&playlist_id).await?;
 
     let db_guard = state.db.lock().map_err(|_| crate::error::KyokuError::DbLocked)?;
     let root = db_guard

@@ -30,7 +30,7 @@ npm run tauri dev     # local desktop app with hot reload
 npm run tauri build   # production .app / .dmg
 ```
 
-No Spotify connection is needed to browse the app shell. Connecting Spotify (playlist import + auto-sync) uses your own Spotify Client ID.
+No login, no account, no Client ID. Paste any public playlist link and Kyoku fetches its metadata through the same public endpoint the web player uses.
 
 ## Tech
 
@@ -39,7 +39,7 @@ No Spotify connection is needed to browse the app shell. Connecting Spotify (pla
 * **Icons** - Lucide, exclusively
 * **State** - Zustand stores over Tauri commands, no heavy framework
 * **Shell** - Tauri v2 (Rust backend + native webview), custom protocol for local audio
-* **Data** - Spotify Web API (PKCE) for metadata, SQLite as source of truth, filesystem as cache
+* **Data** - Public Spotify web endpoints (no login, no Premium needed) for metadata, SQLite as source of truth, filesystem as cache
 * **Tools** - Bundled `spotdl`, `yt-dlp`, and `ffmpeg` sidecars, so users never install Python
 
 ## Development phases
@@ -47,26 +47,16 @@ No Spotify connection is needed to browse the app shell. Connecting Spotify (pla
 **Completed**
 
 * [x] Phase 1 - Foundation: Tauri + React shell, design tokens, pill nav, onboarding folder picker, SQLite schema, settings defaults
+* [x] Phase 2 - Public playlist fetching (no login): pathfinder API, ISRC capture, preview + import with folder creation and track diffing
 
 **Up next**
 
-* [ ] Phase 2 - Spotify auth (PKCE) and playlist fetching
 * [ ] Phase 3 - Download engine: spotdl orchestration, verification scoring, quarantine
 * [ ] Phase 4 - Library UI and local playback with synced lyrics
 * [ ] Phase 5 - Enrichment: duplicates, cover art backfill, lrclib lyrics
 * [ ] Phase 6 - Auto-sync daemon and Sync Center
 * [ ] Phase 7 - Apple Music export with duplicate checks
 * [ ] Phase 8 - Settings (basic + advanced), dark/light polish, updater and signing
-
-## Spotify setup
-
-Kyoku uses your own Spotify app credentials (free, 2 minutes). Full step-by-step arrives with Phase 2 — roughly:
-
-1. Open the Spotify Developer Dashboard and create an app.
-2. Add the Kyoku redirect URI as allowed.
-3. Paste the Client ID into Kyoku Settings.
-
-Nothing is committed to the repo; the Client ID lives in your local settings only.
 
 ## License
 

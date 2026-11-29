@@ -30,14 +30,13 @@ thiserror = "2"
 regex = "1"
 sanitize-filename = "0.6"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
-url = "2"
-sha2 = "0.10"
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "cookies"] }
+hex = "0.4"
+hmac = "0.12"
+sha1 = "0.10"
 base64 = "0.22"
-rand = "0.8"
-keyring = "3"
-tiny_http = "0.12"
-open = "5"
+data-encoding = "2"
+url = "2"
 
 [features]
 default = ["custom-protocol"]

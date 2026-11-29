@@ -16,13 +16,9 @@ use commands::download_retry_failed;
 use commands::download_start;
 use commands::download_tools_status;
 use commands::{
-    disconnect_spotify, get_library_overview, get_playlist_detail, get_settings,
-    import_spotify_playlist, preview_spotify_playlist,
-    set_library_root, set_setting, spotify_login,
-    spotify_status,
+    get_library_overview, get_playlist_detail, get_settings,
+    import_spotify_playlist, preview_spotify_playlist, set_library_root, set_setting,
 };
-use commands::{set_spotify_client_id, spotify_client_id_state};
-use commands::{spotify_manual_finish, spotify_manual_start};
 use db::Database;
 use error::KyokuError;
 
@@ -50,13 +46,6 @@ pub fn run() {
             preview_spotify_playlist,
             set_library_root,
             set_setting,
-            spotify_login,
-            spotify_status,
-            disconnect_spotify,
-            set_spotify_client_id,
-            spotify_client_id_state,
-            spotify_manual_start,
-            spotify_manual_finish,
             download_start,
             download_cancel,
             download_queue_state,

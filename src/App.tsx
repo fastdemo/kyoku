@@ -14,8 +14,6 @@ export default function App() {
   const setTab = useKyoku((s) => s.setTab)
   const theme = useKyokuState((s) => s.theme)
   const overview = useKyoku((s) => s.overview)
-  const spotify = useKyoku((s) => s.spotify)
-  const clientIdSet = useKyoku((s) => s.clientIdSet)
 
   useEffect(() => {
     applyStoredTheme(theme)
@@ -36,9 +34,8 @@ export default function App() {
     )
   }
 
-  // Onboarding until: folder picked + Client ID saved + Spotify connected.
-  const needsOnboarding =
-    !overview?.root || clientIdSet !== true || !spotify?.connected
+  // Onboarding until a library folder is picked. No login anywhere.
+  const needsOnboarding = !overview?.root
 
   return (
     <div className="flex h-full flex-col">

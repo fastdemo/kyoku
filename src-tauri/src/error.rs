@@ -17,14 +17,10 @@ pub enum KyokuError {
     InvalidSetting(String),
     #[error("failed to resolve app data dir: {0}")]
     AppData(String),
-    #[error("Spotify client ID is not set (add it in Settings)")]
-    SpotifyNotConfigured,
     #[error("Spotify error: {0}")]
     Spotify(String),
     #[error("{0}")]
     SpotifyAuth(String),
-    #[error("keyring error: {0}")]
-    Keyring(String),
     #[error("download tool error: {0}")]
     Tool(String),
     #[error("{0}")]

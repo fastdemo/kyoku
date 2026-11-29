@@ -1,115 +1,241 @@
 use crate::error::{KyokuError, KyokuResult};
-use keyring::Entry;
-use rand::{distributions::Alphanumeric, Rng};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-const SPOTIFY_ACCOUNTS: &str = "https://accounts.spotify.com";
-const SPOTIFY_API: &str = "https://api.spotify.com/v1";
-/// Loopback redirect that must be allow-listed in the Spotify dashboard.
-pub const REDIRECT_URI: &str = "http://127.0.0.1:8417/callback";
-const KEYRING_SERVICE: &str = "dev.fastdemo.kyoku";
-const KEYRING_USER: &str = "spotify-refresh-token";
-const CALLBACK_PORT: u16 = 8417;
-const CALLBACK_PATH: &str = "/callback";
+const TOTP_SECRET_URL: &str =
+    "https://code.thetadev.de/ThetaDev/spotify-secrets/raw/branch/main/secrets/secretDict.json";
+/// Hardcoded fallback (mirrors SpotipyFree/spotapi clients).
+const FALLBACK_TOTP_VERSION: i64 = 61;
+const FALLBACK_TOTP_SECRET: &[u8] = &[
+    44, 55, 47, 42, 70, 40, 34, 114, 76, 74, 50, 111, 120, 97, 75, 76, 94, 102, 43,
+    69, 49, 120, 118, 80, 64, 78,
+];
+const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
-/// Spotify Client ID: passed in per call from the settings store (SQLite),
-/// with the env var as a dev fallback. The Client ID is NOT a secret — it
-/// appears in plain sight in every Spotify login URL — so it lives in the
-/// settings table, not the keychain. (The refresh token stays in keychain.)
-pub fn resolve_client_id(configured: Option<String>) -> KyokuResult<String> {
-    if let Some(id) = configured.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        return Ok(id);
-    }
-    std::env::var("KYOKU_SPOTIFY_CLIENT_ID")
-        .map(|s| s.trim().to_string())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or(KyokuError::SpotifyNotConfigured)
+#[derive(Debug, Clone)]
+struct WebSession {
+    access_token: String,
+    client_token: String,
+    client_version: String,
 }
 
-/// Validate + normalize a Client ID before it is stored in settings.
-pub fn normalize_client_id(id: &str) -> KyokuResult<String> {
-    let trimmed = id.trim().to_string();
-    if trimmed.is_empty() {
-        return Err(KyokuError::SpotifyAuth(
-            "Client ID can't be empty.".to_string(),
+/// version + raw secret bytes, live first, fallback second.
+async fn totp_secret(client: &reqwest::Client) -> (i64, Vec<u8>) {
+    if let Ok(res) = client.get(TOTP_SECRET_URL).send().await {
+        if let Ok(map) = res.json::<HashMap<String, Vec<i64>>>().await {
+            if let Some((ver, list)) = map.iter().max_by_key(|(k, _)| k.parse::<i64>().unwrap_or(0)) {
+                if let Ok(version) = ver.parse::<i64>() {
+                    let raw: Vec<u8> = list.iter().map(|v| *v as u8).collect();
+                    if !raw.is_empty() {
+                        return (version, raw);
+                    }
+                }
+            }
+        }
+    }
+    (FALLBACK_TOTP_VERSION, FALLBACK_TOTP_SECRET.to_vec())
+}
+
+fn totp_now(secret: &[u8], _version: i64) -> String {
+    // Mirrors spotapi generate_totp: transform, hex, b32, TOTP-SHA1 6-digit.
+    let transformed: Vec<u8> = secret
+        .iter()
+        .enumerate()
+        .map(|(i, e)| e ^ ((i % 33) as u8 + 9))
+        .collect();
+    let joined: String = transformed.iter().map(|n| n.to_string()).collect();
+    let hexed = hex::encode(joined.as_bytes());
+    let raw = hex::decode(&hexed).unwrap_or_default();
+    let b32 = data_encoding::BASE32_NOPAD.encode(&raw);
+    totp_sha1(&b32)
+}
+
+fn totp_sha1(b32_secret: &str) -> String {
+    use hmac::Mac;
+    let key = data_encoding::BASE32.decode(b32_secret.as_bytes()).unwrap_or_default();
+    let counter =
+        (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) / 30).to_be_bytes();
+    let mut mac = hmac::Hmac::<sha1::Sha1>::new_from_slice(&key).unwrap_or_else(|_| {
+        hmac::Hmac::<sha1::Sha1>::new_from_slice(&[0u8; 20]).unwrap()
+    });
+    mac.update(&counter);
+    let h = mac.finalize().into_bytes();
+    let o = (h[19] & 0xf) as usize;
+    let code = u32::from_be_bytes([h[o] & 0x7f, h[o + 1], h[o + 2], h[o + 3]]) % 1_000_000;
+    format!("{:06}", code)
+}
+
+static WEB_SESSION: std::sync::OnceLock<Mutex<Option<WebSession>>> = std::sync::OnceLock::new();
+
+fn anonymous_client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "Content-Type",
+        "application/json;charset=UTF-8".parse().unwrap(),
+    );
+    headers.insert(
+        "Sec-Ch-Ua",
+        "\"Chromium\";v=\"120\", \"Not(A:Brand\";v=\"24\", \"Google Chrome\";v=\"120\""
+            .parse()
+            .unwrap(),
+    );
+    reqwest::Client::builder()
+        .user_agent(WEB_UA)
+        .default_headers(headers)
+        .cookie_store(true)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+async fn web_session() -> KyokuResult<WebSession> {
+    {
+        let guard = WEB_SESSION
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .map_err(|_| KyokuError::DbLocked)?;
+        if let Some(s) = guard.as_ref() {
+            return Ok(s.clone());
+        }
+    }
+    let client = anonymous_client();
+    let (version, secret) = totp_secret(&client).await;
+    let totp = totp_now(&secret, version);
+
+    // 1. Anonymous web-player token
+    let token_res = client
+        .get("https://open.spotify.com/api/token")
+        .query(&[
+            ("reason", "init"),
+            ("productType", "web-player"),
+            ("totp", &totp),
+            ("totpVer", &version.to_string()),
+            ("totpServer", &totp),
+        ])
+        .send()
+        .await
+        .map_err(|e| KyokuError::Spotify(format!("web session failed: {}", e)))?;
+    if !token_res.status().is_success() {
+        return Err(KyokuError::Spotify(format!(
+            "web session failed: HTTP {}",
+            token_res.status()
+        )));
+    }
+    #[derive(Deserialize)]
+    struct TokenReply {
+        #[serde(rename = "accessToken")]
+        access_token: String,
+        #[serde(rename = "clientId")]
+        client_id: String,
+    }
+    let reply: TokenReply = token_res
+        .json()
+        .await
+        .map_err(|e| KyokuError::Spotify(format!("web session parse: {}", e)))?;
+    log_line("public fetch: anonymous web token OK");
+
+    // 2. Web page for sp_t cookie + server config (client version)
+    let home = client.get("https://open.spotify.com").send().await.map_err(|e| {
+        KyokuError::Spotify(format!("web home failed: {}", e))
+    })?;
+    let html = home.text().await.unwrap_or_default();
+    let cfgraw = html
+        .split("<script id=\"appServerConfig\" type=\"text/plain\">")
+        .nth(1)
+        .and_then(|s| s.split("</script>").next())
+        .unwrap_or("");
+    let cfg_bytes: Vec<u8> = data_encoding::BASE64
+        .decode(cfgraw.trim().as_bytes())
+        .unwrap_or_default();
+    let cfg: serde_json::Value =
+        serde_json::from_slice::<serde_json::Value>(&cfg_bytes).unwrap_or_default();
+    let client_version = cfg
+        .get("clientVersion")
+        .and_then(|v| v.as_str())
+        .unwrap_or("1.2.61.14.gcc0d720c")
+        .to_string();
+
+    let sess = client.get("https://open.spotify.com").send().await.map_err(|e| {
+        KyokuError::Spotify(format!("web session cookies failed: {}", e))
+    })?;
+    let mut sp_t = String::new();
+    for hv in sess.headers().get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(s) = hv.to_str() {
+            if let Some(rest) = s.strip_prefix("sp_t=") {
+                sp_t = rest.split(';').next().unwrap_or("").to_string();
+            }
+        }
+    }
+
+    // 3. Client token (explicit Accept required — endpoint 200s with an
+    // empty body without it, verified live)
+    let ct_res = client
+        .post("https://clienttoken.spotify.com/v1/clienttoken")
+        .header("Authority", "clienttoken.spotify.com")
+        .header("Accept", "application/json")
+        .json(&serde_json::json!({
+            "client_data": {
+                "client_version": client_version,
+                "client_id": reply.client_id,
+                "js_sdk_data": {
+                    "device_brand": "unknown",
+                    "device_model": "unknown",
+                    "os": "windows",
+                    "os_version": "NT 10.0",
+                    "device_id": sp_t,
+                    "device_type": "computer",
+                }
+            }
+        }))
+        .send()
+        .await
+        .map_err(|e| KyokuError::Spotify(format!("client token failed: {}", e)))?;
+    let ct_status = ct_res.status();
+    let ct_body = ct_res.text().await.unwrap_or_default();
+    if ct_body.trim().is_empty() {
+        log_line(&format!(
+            "public fetch: client token empty body (HTTP {})",
+            ct_status
+        ));
+        return Err(KyokuError::Spotify(
+            "Spotify refused the anonymous handshake (empty client token). Try again in a minute.".to_string(),
         ));
     }
-    Ok(trimmed)
-}
+    #[derive(Deserialize)]
+    struct CtReply {
+        #[serde(rename = "granted_token")]
+        granted: Option<CtToken>,
+    }
+    #[derive(Deserialize)]
+    struct CtToken {
+        token: String,
+    }
+    let ct: CtReply = serde_json::from_str(&ct_body).map_err(|e| {
+        log_line(&format!(
+            "public fetch: client token unparseable: {}",
+            &ct_body[..ct_body.len().min(120)]
+        ));
+        KyokuError::Spotify(format!("client token parse: {}", e))
+    })?;
+    let client_token = ct.granted.map(|g| g.token).ok_or_else(|| {
+        KyokuError::Spotify("client token denied".to_string())
+    })?;
+    log_line("public fetch: client token OK");
 
-/// In-memory PKCE verifiers, keyed by `state`. Survives only for the login attempt.
-static PENDING: std::sync::OnceLock<Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
-
-fn pending() -> &'static Mutex<HashMap<String, String>> {
-    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn random_string(len: usize) -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(len)
-        .map(char::from)
-        .collect()
-}
-
-fn pkce_challenge(verifier: &str) -> String {
-    let digest = Sha256::digest(verifier.as_bytes());
-    base64::Engine::encode(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        digest,
-    )
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AuthUrl {
-    pub url: String,
-    pub state: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SpotifyStatus {
-    pub connected: bool,
-    pub display_name: Option<String>,
-}
-
-/// Start a PKCE login: returns the Spotify consent URL to open in the browser.
-pub fn begin_login(configured: Option<String>) -> KyokuResult<AuthUrl> {
-    let id = resolve_client_id(configured)?;
-    let verifier = random_string(96);
-    let state = random_string(24);
-    let challenge = pkce_challenge(&verifier);
-    pending()
+    let session = WebSession {
+        access_token: reply.access_token,
+        client_token,
+        client_version,
+    };
+    if let Ok(mut guard) = WEB_SESSION
+        .get_or_init(|| Mutex::new(None))
         .lock()
-        .map_err(|_| KyokuError::DbLocked)?
-        .insert(state.clone(), verifier);
-
-    // show_dialog=true: forces the consent screen every time, which is what
-    // makes Spotify issue a fresh refresh_token even if Kyoku was approved
-    // before. Without it, repeat logins return only an access_token and the
-    // app can never persist the session (silent connected:false loop).
-    let url = format!(
-        "{}/authorize?response_type=code&client_id={}&scope={}&redirect_uri={}&state={}&code_challenge_method=S256&code_challenge={}&show_dialog=true",
-        SPOTIFY_ACCOUNTS,
-        urlencoding(&id),
-        urlencoding("playlist-read-private playlist-read-collaborative user-read-private"),
-        urlencoding(REDIRECT_URI),
-        urlencoding(&state),
-        urlencoding(&challenge),
-    );
-    Ok(AuthUrl {
-        url,
-        state: state.clone(),
-    })
+    {
+        *guard = Some(session.clone());
+    }
+    Ok(session)
 }
 
-/// Persistent diagnostic log. Every login step lands here so a failure can be
-/// read from disk instead of inferred from the UI.
 pub fn log_line(msg: &str) {
     eprintln!("[kyoku] {}", msg);
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
@@ -126,501 +252,144 @@ pub fn log_line(msg: &str) {
     }
 }
 
-fn urlencoding(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
-}
-
-#[derive(Debug, Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_in: i64,
-}
-
-#[derive(Debug, Clone)]
-pub struct Session {
-    pub access_token: String,
-    pub expires_at: std::time::Instant,
-}
-
-static SESSION: std::sync::OnceLock<Mutex<Option<Session>>> = std::sync::OnceLock::new();
-
-fn session_slot() -> &'static Mutex<Option<Session>> {
-    SESSION.get_or_init(|| Mutex::new(None))
-}
-
-/// Where the refresh token lives when the keychain is unavailable.
-/// Written with owner-only permissions (0600) next to the main database.
-fn fallback_token_path() -> KyokuResult<std::path::PathBuf> {
-    let dir = crate::paths::app_data_dir()?;
-    Ok(dir.join(".spotify-refresh-token"))
-}
-
-fn write_fallback_token(token: &str) -> KyokuResult<()> {
-    let path = fallback_token_path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, token)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
-}
-
-fn read_fallback_token() -> Option<String> {
-    let path = fallback_token_path().ok()?;
-    std::fs::read_to_string(&path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn remove_fallback_token() {
-    if let Ok(path) = fallback_token_path() {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-fn store_refresh_token(token: &str) -> KyokuResult<()> {
-    // File store is AUTHORITATIVE. The macOS keychain in an unsigned/ad-hoc
-    // build reports a successful write and then returns NoEntry on the very
-    // next read (verified in login.log: "persisted" immediately followed by
-    // "refresh token present: false"). So we always persist to an owner-only
-    // file, and treat the keychain as a best-effort extra copy.
-    write_fallback_token(token).map_err(|e| {
-        log_line(&format!("store_refresh_token: FILE WRITE FAILED: {}", e));
-        KyokuError::Spotify(format!("Could not save login: {}", e))
-    })?;
-    log_line("store_refresh_token: written to file store");
-
-    match Entry::new(KEYRING_SERVICE, KEYRING_USER) {
-        Ok(entry) => match entry.set_password(token) {
-            Ok(()) => log_line("store_refresh_token: also written to keychain"),
-            Err(e) => log_line(&format!(
-                "store_refresh_token: keychain write skipped ({})",
-                e
-            )),
-        },
-        Err(e) => log_line(&format!(
-            "store_refresh_token: keychain unavailable ({})",
-            e
-        )),
-    }
-    Ok(())
-}
-
-fn load_refresh_token() -> KyokuResult<Option<String>> {
-    // Read the authoritative file store first; keychain only as a migration
-    // path for installs that logged in before the file store existed.
-    if let Some(token) = read_fallback_token() {
-        return Ok(Some(token));
-    }
-    if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_USER) {
-        if let Ok(pw) = entry.get_password() {
-            if !pw.trim().is_empty() {
-                log_line("load_refresh_token: recovered from keychain");
-                // Promote it into the file store so next boot is instant.
-                let _ = write_fallback_token(&pw);
-                return Ok(Some(pw));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn delete_refresh_token() -> KyokuResult<()> {
-    if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_USER) {
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(e) => {
-                eprintln!("[kyoku] keyring delete failed (continuing): {}", e);
-            }
-        }
-    }
-    remove_fallback_token();
-    Ok(())
-}
-
-async fn exchange_code(code: &str, verifier: &str, client_id: &str) -> KyokuResult<TokenResponse> {
-    let client = reqwest::Client::new();
-    let res = client
-        .post(format!("{}/api/token", SPOTIFY_ACCOUNTS))
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", REDIRECT_URI),
-            ("client_id", client_id),
-            ("code_verifier", verifier),
-        ])
-        .send()
-        .await
-        .map_err(|e| KyokuError::Spotify(e.to_string()))?;
-    if !res.status().is_success() {
-        let status = res.status();
-        let body = res.text().await.unwrap_or_default();
-        log_line(&format!(
-            "exchange_code: HTTP {} body: {}",
-            status,
-            &body[..body.len().min(300)]
-        ));
-        return Err(KyokuError::Spotify(format!("token exchange failed: {}", body)));
-    }
-    res.json::<TokenResponse>()
-        .await
-        .map_err(|e| KyokuError::Spotify(e.to_string()))
-}
-
-/// Complete login after the browser redirects back with `?code=&state=`.
-///
-/// Spins up a one-shot loopback server on 127.0.0.1:8417, opens the Spotify
-/// consent page, waits for the redirect, then exchanges the code. Times out
-/// after 3 minutes so a forgotten browser tab never hangs the app.
-pub async fn login_flow(app: tauri::AppHandle, configured: Option<String>) -> KyokuResult<SpotifyStatus> {
-    use tauri::Emitter;
-    let emit = |msg: String| {
-        let _ = app.emit("spotify-login-progress", msg);
-    };
-
-    log_line("login_flow: start");
-    let auth = begin_login(configured.clone())?;
-    let client_id = resolve_client_id(configured)?;
-    log_line(&format!(
-        "login_flow: auth url built (client_id len {})",
-        client_id.len()
-    ));
-
-    emit("Starting login server on 127.0.0.1:8417…".to_string());
-    let server = tiny_http::Server::http(format!("127.0.0.1:{}", CALLBACK_PORT))
-        .map_err(|e| {
-            log_line(&format!("login_flow: callback bind FAILED: {}", e));
-            KyokuError::Spotify(format!("callback server failed: {}", e))
-        })?;
-    log_line(&format!("login_flow: listening on {}", CALLBACK_PORT));
-
-    // Open the consent page AFTER the loopback server is listening, so the
-    // redirect can never race the bind. Steal-proof: if the browser is
-    // already on the consent page, this is a harmless re-open.
-    let _ = app.emit("spotify-login-progress", "Opening Spotify in your browser…".to_string());
-    match open::that(&auth.url) {
-        Ok(()) => log_line("login_flow: browser opened"),
-        Err(e) => {
-            log_line(&format!("login_flow: open browser FAILED: {}", e));
-            return Err(KyokuError::Spotify(format!("open browser: {}", e)));
-        }
-    }
-    emit("Waiting for Spotify approval in the browser…".to_string());
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    let mut outcome: Option<KyokuResult<(String, String)>> = None;
-    for request in server.incoming_requests() {
-        if std::time::Instant::now() >= deadline {
-            outcome = Some(Err(KyokuError::SpotifyAuth(
-                "Login timed out. Please try connecting again.".to_string(),
-            )));
-            let _ = request.respond(
-                tiny_http::Response::from_string(
-                    "Kyoku: login timed out. You can close this tab.",
-                )
-                .with_status_code(408),
-            );
-            break;
-        }
-
-        let url = request.url().to_string();
-        log_line(&format!("login_flow: request received: {}", &url[..url.len().min(160)]));
-        if url == CALLBACK_PATH
-            || url.starts_with(&format!("{}?", CALLBACK_PATH))
-        {
-            if request.method() != &tiny_http::Method::Get {
-                let _ = request.respond(
-                    tiny_http::Response::from_string("Method not allowed")
-                        .with_status_code(405),
-                );
-                continue;
-            }
-            let query = url.splitn(2, '?').nth(1).unwrap_or("");
-            let params: HashMap<String, String> =
-                url::form_urlencoded::parse(query.as_bytes())
-                    .into_owned()
-                    .collect();
-            if let Some(err) = params.get("error") {
-                log_line(&format!("login_flow: spotify returned error={}", err));
-                outcome = Some(Err(KyokuError::SpotifyAuth(format!(
-                    "Spotify refused login ({}).",
-                    err
-                ))));
-                let _ = request.respond(
-                    tiny_http::Response::from_string(
-                        "Kyoku: login was denied. You can close this tab.",
-                    )
-                    .with_status_code(400),
-                );
-                break;
-            }
-            match (params.get("code"), params.get("state")) {
-                (Some(code), Some(state)) => {
-                    log_line(&format!(
-                        "login_flow: got code (len {}) state (len {})",
-                        code.len(),
-                        state.len()
-                    ));
-                    outcome = Some(Ok((code.clone(), state.clone())));
-                    let _ = request.respond(
-                        tiny_http::Response::from_string(
-                            "Kyoku is connected. You can close this tab.",
-                        )
-                        .with_status_code(200),
-                    );
-                    break;
-                }
-                _ => {
-                    let _ = request.respond(
-                        tiny_http::Response::from_string("Kyoku: bad callback. Try again.")
-                            .with_status_code(400),
-                    );
-                }
-            }
-        }
-    }
-
-    let (code, state) = outcome.ok_or_else(|| {
-        KyokuError::Spotify("Login was interrupted before Spotify responded.".to_string())
-    })??;
-    let _ = app.emit(
-        "spotify-login-progress",
-        "Approval received. Exchanging code with Spotify…".to_string(),
-    );
-    let _ = app.emit(
-        "spotify-login-progress",
-        "Approval received. Saving login…".to_string(),
-    );
-    let status = complete_login(&app, code, state, &client_id).await?;
-    let _ = app.emit(
-        "spotify-login-progress",
-        "Login saved. Connected.".to_string(),
-    );
-    Ok(status)
-}
-
-/// Complete login after the browser redirects back with `?code=&state=` (kept
-/// for tests and for manual deep-link flows).
-pub async fn complete_login(
-    app: &tauri::AppHandle,
-    code: String,
-    state: String,
-    client_id: &str,
-) -> KyokuResult<SpotifyStatus> {
-    log_line("complete_login: looking up PKCE verifier");
-    let verifier = pending()
-        .lock()
-        .map_err(|_| KyokuError::DbLocked)?
-        .remove(&state)
-        .ok_or_else(|| {
-            log_line("complete_login: PKCE verifier MISSING for state (session lost)");
-            KyokuError::SpotifyAuth(
-                "Login session expired. Please try connecting again.".to_string(),
-            )
-        })?;
-    log_line("complete_login: verifier found, exchanging code");
-    let tokens = exchange_code(&code, &verifier, client_id).await?;
-    log_line(&format!(
-        "complete_login: token exchange OK (refresh token present: {})",
-        tokens.refresh_token.is_some()
-    ));
-    match tokens.refresh_token {
-        Some(refresh) => {
-            // KEY DIAGNOSTIC: keychain write is the prime suspect for silent
-            // post-approval failure (c). Surface every outcome as a progress
-            // event so the button narrates instead of dying quietly.
-            store_refresh_token(&refresh)?;
-            log_line("complete_login: refresh token persisted");
-        }
-        None => {
-            return Err(KyokuError::SpotifyAuth(
-                "Spotify didn't return a login token. Remove Kyoku at \
-                 open.spotify.com/account/apps, wait a minute, and connect again."
-                    .to_string(),
-            ))
-        }
-    }
-    *session_slot()
-        .lock()
-        .map_err(|_| KyokuError::DbLocked)? = Some(Session {
-        access_token: tokens.access_token,
-        expires_at: std::time::Instant::now()
-            + std::time::Duration::from_secs(tokens.expires_in.saturating_sub(60) as u64),
-    });
-    status(client_id).await
-}
-
-async fn refresh(client_id: &str) -> KyokuResult<String> {
-    let refresh_token =
-        load_refresh_token()?.ok_or(KyokuError::SpotifyAuth("Not connected.".to_string()))?;
-    let client = reqwest::Client::new();
-    let res = client
-        .post(format!("{}/api/token", SPOTIFY_ACCOUNTS))
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &refresh_token),
-            ("client_id", client_id),
-        ])
-        .send()
-        .await
-        .map_err(|e| KyokuError::Spotify(e.to_string()))?;
-    if !res.status().is_success() {
-        let body = res.text().await.unwrap_or_default();
-        if body.contains("invalid_grant") {
-            delete_refresh_token()?;
-            *session_slot()
-                .lock()
-                .map_err(|_| KyokuError::DbLocked)? = None;
-        }
-        return Err(KyokuError::Spotify(format!("token refresh failed: {}", body)));
-    }
-    let tokens = res
-        .json::<TokenResponse>()
-        .await
-        .map_err(|e| KyokuError::Spotify(e.to_string()))?;
-    if let Some(refresh) = tokens.refresh_token {
-        store_refresh_token(&refresh)?;
-    }
-    let access = tokens.access_token.clone();
-    *session_slot()
-        .lock()
-        .map_err(|_| KyokuError::DbLocked)? = Some(Session {
-        access_token: tokens.access_token,
-        expires_at: std::time::Instant::now()
-            + std::time::Duration::from_secs(tokens.expires_in.saturating_sub(60) as u64),
-    });
-    Ok(access)
-}
-
-/// Valid access token, refreshing transparently when needed.
-pub async fn access_token(client_id: &str) -> KyokuResult<String> {
-    {
-        let guard = session_slot()
-            .lock()
-            .map_err(|_| KyokuError::DbLocked)?;
-        if let Some(session) = guard.as_ref() {
-            if session.expires_at > std::time::Instant::now() {
-                return Ok(session.access_token.clone());
-            }
-        }
-    }
-    refresh(client_id).await
-}
-
-#[derive(Debug, Deserialize)]
-struct MeResponse {
-    display_name: Option<String>,
-}
-
-pub async fn status(client_id: &str) -> KyokuResult<SpotifyStatus> {
-    let stored = load_refresh_token()?;
-    log_line(&format!(
-        "status: refresh token present: {}",
-        stored.is_some()
-    ));
-    if stored.is_none() {
-        eprintln!("[kyoku] status: no refresh token in keychain");
-        return Ok(SpotifyStatus {
-            connected: false,
-            display_name: None,
-        });
-    }
-    match access_token(client_id).await {
-        Err(_) => Ok(SpotifyStatus {
-            connected: true,
-            display_name: None,
-        }),
-        Ok(token) => {
-            let client = reqwest::Client::new();
-            let res = client
-                .get(format!("{}/me", SPOTIFY_API))
-                .bearer_auth(token)
-                .send()
-                .await
-                .map_err(|e| KyokuError::Spotify(e.to_string()))?;
-            if !res.status().is_success() {
-                return Ok(SpotifyStatus {
-                    connected: true,
-                    display_name: None,
-                });
-            }
-            let me = res
-                .json::<MeResponse>()
-                .await
-                .map_err(|e| KyokuError::Spotify(e.to_string()))?;
-            Ok(SpotifyStatus {
-                connected: true,
-                display_name: me.display_name,
-            })
-        }
-    }
-}
-
-pub async fn disconnect() -> KyokuResult<()> {
-    delete_refresh_token()?;
-    *session_slot()
-        .lock()
-        .map_err(|_| KyokuError::DbLocked)? = None;
-    Ok(())
-}
 
 // ---------- Playlist fetching ----------
 
+// ---------- Public pathfinder structs (no OAuth, Exportify-style) ----------
+// api-partner.spotify.com/pathfinder/v1/query, operationName=fetchPlaylist.
+// Verified live: returns full track metadata + ISRCs with zero auth.
+
 #[derive(Debug, Deserialize)]
-struct ImageObject {
+struct PathfinderResponse {
+    data: PathfinderData,
+}
+
+#[derive(Debug, Deserialize)]
+struct PathfinderData {
+    #[serde(rename = "playlistV2")]
+    playlist_v2: PathfinderPlaylist,
+}
+
+#[derive(Debug, Deserialize)]
+struct PathfinderPlaylist {
+    uri: String,
+    name: String,
+    #[serde(default, rename = "coverArt")]
+    cover_art: Option<PathfinderImage>,
+    content: PathfinderContent,
+}
+
+#[derive(Debug, Deserialize)]
+struct PathfinderContent {
+    #[serde(rename = "totalCount")]
+    total_count: i64,
+    #[serde(default)]
+    items: Vec<PathfinderItem>,
+    // Newer responses nest rows under items[].itemV2 directly at content
+    // level — no extra wrapper. Unknown fields are ignored by default.
+}
+
+#[derive(Debug, Deserialize)]
+struct PathfinderItem {
+    #[serde(default, rename = "itemV2")]
+    item_v2: Option<PathfinderWrapper>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PathfinderWrapper {
+    data: PathfinderTrackData,
+}
+
+#[derive(Debug, Deserialize)]
+struct PathfinderTrackData {
+    uri: String,
+    name: String,
+    #[serde(default, rename = "trackDuration")]
+    track_duration: Option<PathfinderDuration>,
+    #[serde(default, rename = "trackNumber")]
+    track_number: Option<i64>,
+    #[serde(default)]
+    artists: PathfinderArtists,
+    #[serde(default, rename = "albumOfTrack")]
+    album_of_track: Option<PathfinderAlbumRef>,
+    #[serde(default, rename = "associationsV3")]
+    associations: Option<PathfinderAssociations>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PathfinderDuration {
+    #[serde(default, rename = "totalMilliseconds")]
+    total_ms: i64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PathfinderArtists {
+    #[serde(default)]
+    items: Vec<PathfinderArtistItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PathfinderArtistItem {
+    #[serde(default)]
+    uri: String,
+    #[serde(default)]
+    profile: PathfinderProfile,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PathfinderProfile {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PathfinderAlbumRef {
+    #[serde(default)]
+    uri: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "coverArt")]
+    cover_art: Option<PathfinderImage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PathfinderImage {
+    #[serde(default)]
+    sources: Vec<PathfinderCover>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PathfinderCover {
+    #[serde(default)]
     url: String,
-    #[allow(dead_code)]
-    height: Option<u32>,
-    #[allow(dead_code)]
-    width: Option<u32>,
+    #[serde(default)]
+    width: i64,
+    #[serde(default)]
+    height: i64,
 }
 
 #[derive(Debug, Deserialize)]
-struct PlaylistResponse {
-    id: String,
-    name: String,
-    snapshot_id: String,
-    images: Vec<ImageObject>,
-    tracks: PageObject,
+struct PathfinderAssociations {
+    #[serde(default, rename = "audioAssociations")]
+    audio: Option<PathfinderAudioPage>,
 }
 
 #[derive(Debug, Deserialize)]
-struct PageObject {
-    items: Vec<Option<PlaylistItem>>,
-    next: Option<String>,
+struct PathfinderAudioPage {
+    #[serde(default)]
+    items: Vec<PathfinderAudioItem>,
 }
 
 #[derive(Debug, Deserialize)]
-struct PlaylistItem {
-    track: Option<TrackObject>,
+struct PathfinderAudioItem {
+    #[serde(default, rename = "externalIds")]
+    external_ids: Option<PathfinderExternalIds>,
 }
 
-#[derive(Debug, Deserialize)]
-struct TrackObject {
-    id: Option<String>,
-    name: String,
-    artists: Vec<ArtistObject>,
-    album: AlbumObject,
-    duration_ms: u64,
-    track_number: u32,
-    external_ids: Option<HashMap<String, String>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ArtistObject {
-    name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AlbumObject {
-    name: String,
-    images: Vec<ImageObject>,
+#[derive(Debug, Deserialize, Default)]
+struct PathfinderExternalIds {
+    #[serde(default)]
+    isrc: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -646,21 +415,78 @@ pub struct FetchedPlaylist {
     pub tracks: Vec<FetchedTrack>,
 }
 
-fn to_fetched(track: TrackObject) -> Option<FetchedTrack> {
-    let spotify_id = track.id?;
-    if track.name.is_empty() {
+fn uri_id(uri: &str) -> String {
+    uri.rsplit(':').next().unwrap_or(uri).to_string()
+}
+
+fn best_cover(sources: &[PathfinderCover]) -> Option<String> {
+    // Prefer the largest image (width desc), fall back to first non-empty.
+    let mut sorted: Vec<&PathfinderCover> = sources.iter().collect();
+    sorted.sort_by(|a, b| b.width.cmp(&a.width));
+    sorted
+        .into_iter()
+        .map(|c| c.url.clone())
+        .find(|u| !u.is_empty())
+}
+
+fn item_to_fetched(item: &PathfinderItem, index: usize) -> Option<FetchedTrack> {
+    let wrapper = match item.item_v2.as_ref() {
+        Some(w) => w,
+        None => {
+            if index == 0 {
+                log_line("public fetch: first item has no itemV2");
+            }
+            return None;
+        }
+    };
+    let d = &wrapper.data;
+    if d.name.trim().is_empty() {
+        if index == 0 {
+            log_line("public fetch: first item has empty name");
+        }
         return None;
     }
-    let artists: Vec<String> = track.artists.into_iter().map(|a| a.name).collect();
+    // Skip non-track rows (episodes, trailers): track URIs only.
+    if !d.uri.starts_with("spotify:track:") {
+        if index == 0 {
+            log_line(&format!("public fetch: first item uri not a track: {}", &d.uri[..d.uri.len().min(60)]));
+        }
+        return None;
+    }
+    let artists: Vec<String> = d
+        .artists
+        .items
+        .iter()
+        .map(|a| a.profile.name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .collect();
+    let album = d.album_of_track.as_ref();
+    let isrc = d
+        .associations
+        .as_ref()
+        .and_then(|a| a.audio.as_ref())
+        .and_then(|p| p.items.first())
+        .and_then(|i| i.external_ids.as_ref())
+        .and_then(|e| e.isrc.clone())
+        .filter(|s| !s.trim().is_empty());
+    let cover = album
+        .and_then(|a| a.cover_art.as_ref())
+        .and_then(|c| best_cover(&c.sources));
     Some(FetchedTrack {
-        spotify_id,
-        isrc: track.external_ids.and_then(|m| m.get("isrc").cloned()),
-        title: track.name,
+        spotify_id: uri_id(&d.uri),
+        isrc,
+        title: d.name.clone(),
         artists,
-        album: Some(track.album.name),
-        album_art_url: track.album.images.into_iter().next().map(|i| i.url),
-        duration_ms: u32::try_from(track.duration_ms).ok(),
-        track_number: Some(track.track_number),
+        album: album.map(|a| a.name.clone()),
+        album_art_url: cover,
+        duration_ms: d
+            .track_duration
+            .as_ref()
+            .and_then(|dur| u32::try_from(dur.total_ms).ok()),
+        track_number: d
+            .track_number
+            .and_then(|n| u32::try_from(n).ok())
+            .or(Some(index as u32 + 1)),
     })
 }
 
@@ -701,143 +527,255 @@ pub fn parse_playlist_id(input: &str) -> KyokuResult<String> {
     ))
 }
 
-pub async fn fetch_playlist(configured: Option<String>, playlist_id: &str) -> KyokuResult<FetchedPlaylist> {
-    let client_id = resolve_client_id(configured)?;
-    let token = access_token(&client_id).await?;
-    let client = reqwest::Client::new();
+pub async fn fetch_playlist(playlist_id: &str) -> KyokuResult<FetchedPlaylist> {
+    // PUBLIC fetch — no OAuth, no Client ID, no Premium requirement.
+    // Same endpoint Exportify/spotdl use: the partner pathfinder GraphQL
+    // API with the public web client's persisted query. Verified live.
+    //
+    let client = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        .build()
+        .map_err(|e| KyokuError::Spotify(e.to_string()))?;
 
+    let query_hash = pathfinder_hash(&client).await?;
+
+    let mut tracks: Vec<FetchedTrack> = Vec::new();
+    let mut name = String::new();
+    let mut cover_url: Option<String> = None;
+    let mut offset: i64 = 0;
+    // Upper limit mirrors spotapi's paginator (343/page).
+    const LIMIT: i64 = 343;
+    loop {
+        let page = fetch_playlist_page(&client, &query_hash, playlist_id, offset, LIMIT).await?;
+        if offset == 0 {
+            name = page.name.clone();
+            cover_url = page
+                .cover_art
+                .as_ref()
+                .and_then(|c| best_cover(&c.sources));
+        }
+        let total = page.content.total_count;
+        log_line(&format!(
+            "public fetch: page offset {} got {} raw items (total {})",
+            offset,
+            page.content.items.len(),
+            total
+        ));
+        let base = tracks.len();
+        let before = tracks.len();
+        tracks.extend(
+            page.content
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| item_to_fetched(item, base + i)),
+        );
+        log_line(&format!(
+            "public fetch: page offset {} converted {}/{} rows",
+            offset,
+            tracks.len() - before,
+            page.content.items.len()
+        ));
+        offset += LIMIT;
+        if offset >= total || page.content.items.is_empty() {
+            break;
+        }
+    }
+
+    if name.trim().is_empty() {
+        return Err(KyokuError::SpotifyAuth(
+            "Playlist not found. It may be private or deleted.".to_string(),
+        ));
+    }
+
+    Ok(FetchedPlaylist {
+        spotify_id: playlist_id.to_string(),
+        name,
+        // No snapshot without OAuth: use total+first/last ids as a cheap
+        // change fingerprint for future delta checks.
+        snapshot_id: format!("pub:{}:{}", tracks.len(), tracks.last().map(|t| t.spotify_id.as_str()).unwrap_or("")),
+        cover_url,
+        tracks,
+    })
+}
+
+/// Persisted-query hash for operationName=fetchPlaylist. Fetched once from
+/// the web client's bundled JS (same trick every public client uses) and
+/// cached in-process.
+static QUERY_HASH: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
+
+async fn pathfinder_hash(client: &reqwest::Client) -> KyokuResult<String> {
+    if let Some(cached) = QUERY_HASH.get() {
+        if let Ok(guard) = cached.lock() {
+            if !guard.is_empty() {
+                return Ok(guard.clone());
+            }
+        }
+    }
+    crate::spotify::log_line("public fetch: resolving pathfinder query hash");
+    // The public web embed exposes the persisted query manifest. Fall back
+    // to probing known-good hashes if the manifest layout changes.
+    let hash = resolve_query_hash(client).await?;
+    let slot = QUERY_HASH.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = hash.clone();
+    }
+    Ok(hash)
+}
+
+async fn resolve_query_hash(client: &reqwest::Client) -> KyokuResult<String> {
+    // 1. Try the embed page's script manifest for fetchPlaylist's hash.
+    if let Ok(embed) = client
+        .get("https://open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M")
+        .send()
+        .await
+    {
+        if let Ok(html) = embed.text().await {
+            // Script URLs look like /encore/web/.../playlist.js chunks; the
+            // persisted hash lives inside the JS as "fetchPlaylist" + hash.
+            if let Some(h) = scan_hash_in_scripts(client, &html).await {
+                return Ok(h);
+            }
+        }
+    }
+    // 2. Live-verified fallback (resolved from the web-player JS bundle;
+    //    persisted queries are stable for months at a time).
+    Ok("21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf".to_string())
+}
+
+async fn scan_hash_in_scripts(client: &reqwest::Client, html: &str) -> Option<String> {
+    // Collect script srcs and grep for spotapi's exact registration shape:
+    // "fetchPlaylist","query","<64hex>". (Bare proximity matching produced
+    // stale hashes — the registration pair is the only reliable signal.)
+    let mut count = 0;
+    for part in html.split("src=\"").skip(1) {
+        let src = part.split('"').next().unwrap_or("");
+        if src.is_empty() || count >= 6 {
+            continue;
+        }
+        count += 1;
+        let url = if src.starts_with("http") {
+            src.to_string()
+        } else {
+            format!("https://open.spotify.com{}", src)
+        };
+        let Ok(js) = client.get(&url).send().await else {
+            continue;
+        };
+        let Ok(body) = js.text().await else {
+            continue;
+        };
+        if let Some(h) = hash_registered(&body) {
+            crate::spotify::log_line("public fetch: hash found in web JS");
+            return Some(h);
+        }
+    }
+    None
+}
+
+fn hash_registered(body: &str) -> Option<String> {
+    // Mirrors spotapi's part_hash("fetchPlaylist"): the registration reads
+    // "fetchPlaylist","query","<sha256>". Byte-scan for the literal pair.
+    let needle = "\"fetchPlaylist\",\"query\",\"";
+    let mut search = 0;
+    while let Some(pos) = body[search..].find(needle) {
+        let start = search + pos + needle.len();
+        let rest = &body[start..];
+        if rest.len() >= 64 {
+            let candidate = &rest[..64];
+            if candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(candidate.to_string());
+            }
+        }
+        search = start;
+    }
+    None
+}
+
+async fn fetch_playlist_page(
+    client: &reqwest::Client,
+    query_hash: &str,
+    playlist_id: &str,
+    offset: i64,
+    limit: i64,
+) -> KyokuResult<PathfinderPlaylist> {
+    let variables = serde_json::json!({
+        "uri": format!("spotify:playlist:{}", playlist_id),
+        "offset": offset,
+        "limit": limit,
+        "enableWatchFeedEntrypoint": false,
+    });
+    let extensions = serde_json::json!({
+        "persistedQuery": { "version": 1, "sha256Hash": query_hash }
+    });
+    let session = web_session().await?;
     let res = client
-        .get(format!("{}/playlists/{}", SPOTIFY_API, playlist_id))
-        .bearer_auth(&token)
+        .post("https://api-partner.spotify.com/pathfinder/v1/query")
+        .header("origin", "https://open.spotify.com")
+        .header("referer", "https://open.spotify.com/")
+        .header("authorization", format!("Bearer {}", session.access_token))
+        .header("client-token", session.client_token)
+        .header("spotify-app-version", session.client_version)
+        .header("app-platform", "WebPlayer")
         .query(&[
-            ("fields", "id,name,snapshot_id,images,tracks.items(track(id,name,artists(name),album(name,images),duration_ms,track_number,external_ids)),tracks.next"),
-            ("market", "from_token"),
+            ("operationName", "fetchPlaylist"),
+            ("variables", &variables.to_string()),
+            ("extensions", &extensions.to_string()),
         ])
+        // Explicit Content-Length: reqwest/hyper omits it on bodiless POSTs
+        // (unlike requests/curl_cffi) and this endpoint 411s without it.
+        .header("content-length", "0")
+        .body(Vec::<u8>::new())
         .send()
         .await
         .map_err(|e| KyokuError::Spotify(e.to_string()))?;
+    log_line(&format!("public fetch: pathfinder HTTP {}", res.status()));
     if res.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(KyokuError::SpotifyAuth(
             "Playlist not found. It may be private or deleted.".to_string(),
         ));
     }
     if !res.status().is_success() {
+        let status = res.status();
         let body = res.text().await.unwrap_or_default();
+        crate::spotify::log_line(&format!(
+            "public fetch: HTTP {} body: {}",
+            status,
+            &body[..body.len().min(300)]
+        ));
         return Err(KyokuError::Spotify(format!("fetch failed: {}", body)));
     }
-    let mut page = res
-        .json::<PlaylistResponse>()
+    let parsed: PathfinderResponse = res
+        .json()
         .await
         .map_err(|e| KyokuError::Spotify(e.to_string()))?;
+    Ok(parsed.data.playlist_v2)
+}
 
-    let mut tracks: Vec<FetchedTrack> = page
-        .tracks
-        .items
-        .drain(..)
-        .flatten()
-        .filter_map(|item| item.track)
-        .filter_map(to_fetched)
-        .collect();
+#[cfg(test)]
+mod live_probes {
+    // Ignored by default: needs network. Run with
+    //   cargo test -- --ignored --nocapture
+    use super::*;
 
-    // Follow pagination for large playlists.
-    let mut next = page.tracks.next;
-    while let Some(url) = next.take() {
-        let res = client
-            .get(&url)
-            .bearer_auth(&token)
-            .send()
+    #[tokio::test]
+    #[ignore]
+    async fn public_fetch_top_hits() {
+        let pl = fetch_playlist("37i9dQZF1DXcBWIGoYBM5M")
             .await
-            .map_err(|e| KyokuError::Spotify(e.to_string()))?;
-        if !res.status().is_success() {
-            let body = res.text().await.unwrap_or_default();
-            return Err(KyokuError::Spotify(format!("fetch failed: {}", body)));
-        }
-        let mut page = res
-            .json::<PageObject>()
-            .await
-            .map_err(|e| KyokuError::Spotify(e.to_string()))?;
-        tracks.extend(
-            page.items
-                .drain(..)
-                .flatten()
-                .filter_map(|item| item.track)
-                .filter_map(to_fetched),
+            .expect("public fetch works");
+        eprintln!("LIVE name={} tracks={}", pl.name, pl.tracks.len());
+        eprintln!(
+            "LIVE first={:?} isrc={:?} dur={:?}",
+            pl.tracks.first().map(|t| (&t.title, &t.artists)),
+            pl.tracks.first().and_then(|t| t.isrc.clone()),
+            pl.tracks.first().and_then(|t| t.duration_ms),
         );
-        next = page.next;
+        assert!(!pl.name.is_empty());
+        assert!(!pl.tracks.is_empty());
+        let with_isrc = pl.tracks.iter().filter(|t| t.isrc.is_some()).count();
+        eprintln!("LIVE isrc coverage: {}/{}", with_isrc, pl.tracks.len());
     }
-
-    Ok(FetchedPlaylist {
-        spotify_id: page.id,
-        name: page.name,
-        snapshot_id: page.snapshot_id,
-        cover_url: page.images.into_iter().next().map(|i| i.url),
-        tracks,
-    })
-}
-
-/// Manual login, step 1: build the consent URL and open the browser WITHOUT
-/// starting the loopback server. The redirect will fail to load (nothing is
-/// listening) and the browser address bar keeps the `?code=…&state=…` values,
-/// which the user pastes back into step 2. This bypasses ports, firewalls,
-/// sandboxing, and every timing issue the loopback path can hit.
-pub fn manual_start(configured: Option<String>) -> KyokuResult<AuthUrl> {
-    log_line("manual_start: building auth url (no loopback server)");
-    let auth = begin_login(configured)?;
-    match open::that(&auth.url) {
-        Ok(()) => log_line("manual_start: browser opened"),
-        Err(e) => log_line(&format!("manual_start: open browser FAILED: {}", e)),
-    }
-    Ok(auth)
-}
-
-/// Manual login, step 2: accept whatever the user pasted (full redirect URL,
-/// query string, or `code=…&state=…`) and finish the PKCE exchange.
-pub async fn manual_finish(
-    app: &tauri::AppHandle,
-    configured: Option<String>,
-    pasted: String,
-) -> KyokuResult<SpotifyStatus> {
-    let client_id = resolve_client_id(configured)?;
-    let trimmed = pasted.trim();
-    log_line(&format!(
-        "manual_finish: pasted input len {}",
-        trimmed.len()
-    ));
-
-    // Accept a full URL, a bare query string, or just "code=..&state=..".
-    let query = trimmed
-        .split_once('?')
-        .map(|(_, q)| q)
-        .unwrap_or(trimmed);
-    let params: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
-        .into_owned()
-        .collect();
-
-    let code = params
-        .get("code")
-        .cloned()
-        .ok_or_else(|| {
-            log_line("manual_finish: no code= found in pasted text");
-            KyokuError::SpotifyAuth(
-                "That text doesn't contain a Spotify login code. Copy the full address bar URL after approving.".to_string(),
-            )
-        })?;
-    let state = params.get("state").cloned().unwrap_or_default();
-    if state.is_empty() {
-        log_line("manual_finish: no state= found (continuing with code only)");
-    }
-    log_line(&format!(
-        "manual_finish: code len {} state len {}",
-        code.len(),
-        state.len()
-    ));
-
-    let status = complete_login(app, code, state, &client_id).await?;
-    log_line(&format!(
-        "manual_finish: done, connected={}",
-        status.connected
-    ));
-    Ok(status)
 }
 
 #[cfg(test)]
@@ -845,14 +783,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_token_store_roundtrips() {
-        // Uses the real app data dir; writes and removes immediately.
-        let token = "unit-test-refresh-token-value";
-        write_fallback_token(token).expect("write");
-        let got = read_fallback_token();
-        assert_eq!(got.as_deref(), Some(token));
-        remove_fallback_token();
-        assert!(read_fallback_token().is_none());
+    fn login_log_writes() {
+        // Login diagnostics must never crash, even in tests.
+        log_line("unit test ping");
+        let dir = crate::paths::app_data_dir().expect("app data dir");
+        assert!(dir.join("login.log").exists());
     }
 
     #[test]
@@ -876,20 +811,92 @@ mod tests {
         assert!(parse_playlist_id("").is_err());
     }
 
+    fn empty_item() -> PathfinderItem {
+        PathfinderItem { item_v2: None }
+    }
+
     #[test]
-    fn skips_local_and_empty_tracks() {
-        let local = TrackObject {
-            id: None,
-            name: "Local file".to_string(),
-            artists: vec![],
-            album: AlbumObject {
-                name: "Local".to_string(),
-                images: vec![],
-            },
-            duration_ms: 1000,
-            track_number: 1,
-            external_ids: None,
+    fn skips_empty_and_nontrack_rows() {
+        // No data at all
+        assert!(item_to_fetched(&empty_item(), 0).is_none());
+
+        // Episode row (not a track) is skipped even with a name
+        let episode = PathfinderItem {
+            item_v2: Some(PathfinderWrapper {
+                data: PathfinderTrackData {
+                    uri: "spotify:episode:abc123".to_string(),
+                    name: "Some Episode".to_string(),
+                    track_duration: None,
+                    track_number: None,
+                    artists: PathfinderArtists { items: vec![] },
+                    album_of_track: None,
+                    associations: None,
+                },
+            }),
         };
-        assert!(to_fetched(local).is_none());
+        assert!(item_to_fetched(&episode, 0).is_none());
+
+        // Real track row converts
+        // Real track row converts
+        let track = PathfinderItem {
+            item_v2: Some(PathfinderWrapper {
+                data: PathfinderTrackData {
+                    uri: "spotify:track:1o9mAOmNm3wT2NdyGV1Ard".to_string(),
+                    name: "Babydoll".to_string(),
+                    track_duration: Some(PathfinderDuration { total_ms: 178822 }),
+                    track_number: Some(1),
+                    artists: PathfinderArtists {
+                        items: vec![PathfinderArtistItem {
+                            uri: "spotify:artist:x".to_string(),
+                            profile: PathfinderProfile { name: "Jamie Miller".to_string() },
+                        }],
+                    },
+                    album_of_track: Some(PathfinderAlbumRef {
+                        uri: "spotify:album:y".to_string(),
+                        name: "Babydoll".to_string(),
+                        cover_art: Some(PathfinderImage {
+                            sources: vec![PathfinderCover {
+                                url: "https://i.scdn.co/image/x".to_string(),
+                                width: 640,
+                                height: 640,
+                            }],
+                        }),
+                    }),
+                    associations: Some(PathfinderAssociations {
+                        audio: Some(PathfinderAudioPage {
+                            items: vec![PathfinderAudioItem {
+                                external_ids: Some(PathfinderExternalIds {
+                                    isrc: Some("US1234567890".to_string()),
+                                }),
+                            }],
+                        }),
+                    }),
+                },
+            }),
+        };
+        let got = item_to_fetched(&track, 0).expect("track converts");
+        assert_eq!(got.spotify_id, "1o9mAOmNm3wT2NdyGV1Ard");
+        assert_eq!(got.title, "Babydoll");
+        assert_eq!(got.artists, vec!["Jamie Miller".to_string()]);
+        assert_eq!(got.isrc.as_deref(), Some("US1234567890"));
+        assert_eq!(got.duration_ms, Some(178822));
+    }
+
+    #[test]
+    fn best_cover_picks_largest() {
+        let sources = vec![
+            PathfinderCover { url: "https://x/64".to_string(), width: 64, height: 64 },
+            PathfinderCover { url: "https://x/640".to_string(), width: 640, height: 640 },
+            PathfinderCover { url: "https://x/300".to_string(), width: 300, height: 300 },
+        ];
+        assert_eq!(best_cover(&sources).as_deref(), Some("https://x/640"));
+        let empty: Vec<PathfinderCover> = vec![];
+        assert!(best_cover(&empty).is_none());
+    }
+
+    #[test]
+    fn uri_id_takes_last_segment() {
+        assert_eq!(uri_id("spotify:track:abc123"), "abc123");
+        assert_eq!(uri_id("nocolon"), "nocolon");
     }
 }
