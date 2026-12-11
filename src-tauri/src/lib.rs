@@ -5,8 +5,10 @@ mod commands;
 mod db;
 mod downloads;
 mod error;
+mod lyrics;
 mod models;
 mod paths;
+mod playback;
 mod spotify;
 mod tools;
 
@@ -23,6 +25,8 @@ use commands::{
 };
 use db::Database;
 use error::KyokuError;
+use lyrics::get_track_lyrics;
+use playback::{audio_stream_url, serve_audio};
 
 pub struct AppState {
     pub db: Mutex<Database>,
@@ -34,6 +38,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
+        .register_asynchronous_uri_scheme_protocol(playback::SCHEME, |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                responder.respond(serve_audio(&app, &request).await);
+            });
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let db = Database::open_or_create(&handle)?;
@@ -55,6 +65,8 @@ pub fn run() {
             download_queue_state,
             download_retry_failed,
             download_tools_status,
+            audio_stream_url,
+            get_track_lyrics,
         ])
         .run(tauri::generate_context!())
         .expect("error while running kyoku");

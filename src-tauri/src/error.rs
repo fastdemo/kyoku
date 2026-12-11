@@ -27,6 +27,10 @@ pub enum KyokuError {
     ToolMissing(String),
     #[error("download job was cancelled")]
     Cancelled,
+    #[error("lyrics error: {0}")]
+    Lyrics(String),
+    #[error("{0}")]
+    Playback(String),
 }
 
 impl Serialize for KyokuError {

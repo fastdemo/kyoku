@@ -42,6 +42,59 @@ body {
   color: #fff;
 }
 
+/* Now-playing EQ bars on track rows: three bars bouncing out of phase. */
+@keyframes kyoku-eq {
+  0%,
+  100% {
+    height: 4px;
+  }
+  50% {
+    height: 12px;
+  }
+}
+
+.kyoku-eq {
+  animation: kyoku-eq 0.9s ease-in-out infinite;
+}
+
+/* Range inputs: thin track, red thumb. */
+input[type="range"].kyoku-seek,
+input[type="range"].kyoku-volume {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--kyoku-ink) 14%, transparent);
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].kyoku-seek::-webkit-slider-thumb,
+input[type="range"].kyoku-volume::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--kyoku-accent);
+  border: none;
+  transition: transform 0.16s ease-out;
+}
+
+input[type="range"].kyoku-seek::-webkit-slider-thumb:hover,
+input[type="range"].kyoku-volume::-webkit-slider-thumb:hover {
+  transform: scale(1.2);
+}
+
+input[type="range"].kyoku-seek::-moz-range-thumb,
+input[type="range"].kyoku-volume::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--kyoku-accent);
+  border: none;
+}
+
 /* Overlay scrollbars: float above content, never reserve layout space or
    push content left. Half-weight (~2px) thumb in muted ink. */
 html {

@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { Library } from './components/Library'
 import { Onboarding, ThemeToggle } from './components/Onboarding'
 import { PillNav } from './components/PillNav'
+import { PlayerBar } from './components/PlayerBar'
 import { Settings } from './components/Settings'
 import { SyncCenter } from './components/SyncCenter'
 import { applyStoredTheme, useKyoku } from './store'
@@ -51,6 +52,7 @@ export default function App() {
           <Settings />
         )}
       </main>
+      {!needsOnboarding && <PlayerBar />}
     </div>
   )
 }

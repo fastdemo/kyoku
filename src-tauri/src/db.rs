@@ -582,6 +582,71 @@ impl Database {
     pub fn conn_execute(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> KyokuResult<usize> {
         Ok(self.conn.execute(sql, params)?)
     }
+
+    // ---------- Phase 4: local playback + lyrics ----------
+
+    /// Absolute on-disk path of a track's audio file, if downloaded.
+    pub fn track_audio_path(&self, track_id: &str) -> KyokuResult<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path FROM tracks WHERE id = ?1")?;
+        let mut rows = stmt.query_map(params![track_id], |row| row.get(0))?;
+        if let Some(row) = rows.next() {
+            Ok(row?)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Metadata the lyrics fetcher needs: identity + sidecar location.
+    /// Returns None when the track id is unknown.
+    pub fn track_lyrics_query(&self, track_id: &str) -> KyokuResult<Option<LyricsQuery>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT title, artists, album, duration_ms, file_path
+              FROM tracks WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![track_id], |row| {
+            let artists_json: String = row.get(1)?;
+            let artists: Vec<String> =
+                serde_json::from_str(&artists_json).unwrap_or_default();
+            Ok((
+                row.get::<_, String>(0)?,
+                artists,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let Some(row) = rows.next() else {
+            return Ok(None);
+        };
+        let (title, artists, album, duration_raw, file_path) = row?;
+        let stem = file_path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        Ok(Some(LyricsQuery {
+            title,
+            artists,
+            album,
+            duration_ms: duration_raw.and_then(|v| u32::try_from(v).ok()),
+            stem,
+        }))
+    }
+
+    /// Remember lyric lookup outcome: ok | fallback | missing | pending.
+    /// Plain strings keep every writer (Rust + future migrations) trivially
+    /// compatible with the column's CHECK-free TEXT storage.
+    pub fn set_lyrics_status(&self, track_id: &str, status: &str) -> KyokuResult<()> {
+        let now = Self::now_iso();
+        self.conn.execute(
+            "UPDATE tracks SET lyrics_status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now, track_id],
+        )?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -590,6 +655,16 @@ pub struct JobCounts {
     pub active: i64,
     pub done: i64,
     pub failed: i64,
+}
+
+/// Metadata the lyrics fetcher needs: identity + sidecar location.
+#[derive(Debug, Clone)]
+pub struct LyricsQuery {
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: Option<String>,
+    pub duration_ms: Option<u32>,
+    pub stem: String,
 }
 
 #[derive(Debug, Clone)]

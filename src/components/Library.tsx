@@ -1,6 +1,7 @@
-import { Check, ChevronLeft, Disc3, FolderInput, Link2, ListMusic, Loader2, Trash2, X } from 'lucide-react'
+import { Check, ChevronLeft, Disc3, FolderInput, Link2, ListMusic, Loader2, Play, Trash2, X } from 'lucide-react'
 import { useState } from 'react'
-import { useKyoku, type ImportResult, type PlaylistDetail, type PreviewResult } from '../store'
+import { useKyoku, type ImportResult, type PlaylistDetail, type PreviewResult, type TrackItem } from '../store'
+import { usePlayer, type PlayableTrack } from '../player'
 import { displayStyle, MOTION } from '../theme'
 
 function Stat({ label, value }: { label: string; value: string | number }) {
@@ -280,6 +281,41 @@ function DeleteButton({
 function TrackList({ detail, onBack }: { detail: PlaylistDetail; onBack: () => void }) {
   const active = detail.tracks.filter((t) => !t.removedUpstream)
   const removed = detail.tracks.filter((t) => t.removedUpstream)
+  const playingId = usePlayer((s) => s.current?.id)
+  const isPlaying = usePlayer((s) => s.playing)
+
+  // One queue per playlist view: click any row to play, prev/next walk it.
+  const queue: PlayableTrack[] = active
+    .filter((t) => t.jobStatus === 'done')
+    .map((t) => ({
+      id: t.id,
+      playlistId: detail.id,
+      title: t.title,
+      artists: t.artists,
+      album: t.album,
+      durationMs: t.durationMs,
+      coverUrl: detail.coverPath,
+    }))
+
+  function playTrack(t: TrackItem) {
+    if (t.jobStatus !== 'done') return
+    const track: PlayableTrack = {
+      id: t.id,
+      playlistId: detail.id,
+      title: t.title,
+      artists: t.artists,
+      album: t.album,
+      durationMs: t.durationMs,
+      coverUrl: detail.coverPath,
+    }
+    usePlayer.getState().playTrack(track, queue)
+  }
+
+  function playAll() {
+    if (queue.length === 0) return
+    usePlayer.getState().playQueue(queue, 0)
+  }
+
   return (
     <div>
       <div className="flex items-center justify-between gap-3">
@@ -297,37 +333,108 @@ function TrackList({ detail, onBack }: { detail: PlaylistDetail; onBack: () => v
           onDeleted={onBack}
         />
       </div>
-      <h1 className="mt-2" style={{ ...displayStyle(800), fontSize: 34 }}>
-        {detail.name}
-      </h1>
-      <p className="mt-2 text-[15px]" style={{ color: 'var(--kyoku-muted)' }}>
-        {detail.dirName}/ · {active.length} tracks
-        {removed.length > 0 ? ` · ${removed.length} removed from Spotify (kept locally)` : ''}
-      </p>
-      <ul className="mt-6 flex flex-col gap-1">
-        {active.map((t, i) => (
-          <li
-            key={t.id}
-            className="flex items-center gap-4 rounded-xl px-3 py-2 transition-colors duration-150 hover:bg-[color-mix(in_srgb,var(--kyoku-ink)_5%,transparent)]"
+      <div className="mt-2 flex items-end justify-between gap-4">
+        <div className="min-w-0">
+          <h1 style={{ ...displayStyle(800), fontSize: 34 }}>
+            {detail.name}
+          </h1>
+          <p className="mt-2 text-[15px]" style={{ color: 'var(--kyoku-muted)' }}>
+            {detail.dirName}/ · {active.length} tracks
+            {removed.length > 0 ? ` · ${removed.length} removed from Spotify (kept locally)` : ''}
+          </p>
+        </div>
+        {queue.length > 0 && (
+          <button
+            onClick={playAll}
+            className="flex shrink-0 items-center gap-1.5 rounded-full px-5 py-2.5 text-sm font-semibold text-white transition-transform duration-150 hover:scale-[1.02] active:scale-[0.98]"
+            style={{ background: 'var(--kyoku-accent)', transitionDuration: `${MOTION.duration}s` }}
           >
-            <span
-              className="w-6 shrink-0 text-right font-mono text-xs"
-              style={{ color: 'var(--kyoku-muted)' }}
+            <Play size={14} strokeWidth={2} fill="currentColor" />
+            Play
+          </button>
+        )}
+      </div>
+      <ul className="mt-6 flex flex-col gap-1">
+        {active.map((t, i) => {
+          const isCurrent = playingId === t.id
+          const playable = t.jobStatus === 'done'
+          return (
+            <li
+              key={t.id}
+              onClick={() => playTrack(t)}
+              onDoubleClick={() => playTrack(t)}
+              title={playable ? `Play ${t.title}` : 'Not downloaded yet — press Download in Sync'}
+              className="group flex items-center gap-4 rounded-xl px-3 py-2 transition-colors duration-150 hover:bg-[color-mix(in_srgb,var(--kyoku-ink)_5%,transparent)]"
+              style={{
+                cursor: playable ? 'pointer' : 'default',
+                background: isCurrent ? 'var(--kyoku-accent-soft)' : undefined,
+              }}
             >
-              {t.trackNumber ?? i + 1}
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-medium">{t.title}</p>
-              <p className="truncate text-xs" style={{ color: 'var(--kyoku-muted)' }}>
-                {t.artists.join(', ')}
-                {t.album ? ` · ${t.album}` : ''}
-              </p>
-            </div>
-            <span className="font-mono text-xs" style={{ color: 'var(--kyoku-muted)' }}>
-              {formatDuration(t.durationMs)}
-            </span>
-          </li>
-        ))}
+              <span
+                className="grid w-6 shrink-0 place-items-center text-right font-mono text-xs"
+                style={{ color: isCurrent ? 'var(--kyoku-accent)' : 'var(--kyoku-muted)' }}
+              >
+                {isCurrent ? (
+                  <span
+                    className="flex items-end gap-[2px]"
+                    aria-label={isPlaying ? 'Now playing' : 'Current track'}
+                  >
+                    {[0, 1, 2].map((b) => (
+                      <span
+                        key={b}
+                        className={isPlaying ? 'kyoku-eq' : ''}
+                        style={{
+                          width: 2,
+                          height: isPlaying ? undefined : 3,
+                          minHeight: 3,
+                          maxHeight: 12,
+                          background: 'var(--kyoku-accent)',
+                          borderRadius: 1,
+                          animationDelay: `${b * 0.22}s`,
+                        }}
+                      />
+                    ))}
+                  </span>
+                ) : (
+                  t.trackNumber ?? i + 1
+                )}
+              </span>
+              <div className="min-w-0 flex-1">
+                <p
+                  className="truncate text-sm"
+                  style={{
+                    fontWeight: isCurrent ? 600 : 500,
+                    color: isCurrent ? 'var(--kyoku-accent)' : 'var(--kyoku-ink)',
+                  }}
+                >
+                  {t.title}
+                </p>
+                <p className="truncate text-xs" style={{ color: 'var(--kyoku-muted)' }}>
+                  {t.artists.join(', ')}
+                  {t.album ? ` · ${t.album}` : ''}
+                </p>
+              </div>
+              {playable ? (
+                <Play
+                  size={13}
+                  strokeWidth={2}
+                  className="shrink-0 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
+                  style={{ color: 'var(--kyoku-muted)' }}
+                />
+              ) : (
+                <span
+                  className="shrink-0 rounded-full px-2 py-0.5 font-mono text-[10px]"
+                  style={{ color: 'var(--kyoku-muted)' }}
+                >
+                  {t.jobStatus}
+                </span>
+              )}
+              <span className="font-mono text-xs" style={{ color: 'var(--kyoku-muted)' }}>
+                {formatDuration(t.durationMs)}
+              </span>
+            </li>
+          )
+        })}
       </ul>
       {active.length === 0 && (
         <p className="mt-6 text-sm" style={{ color: 'var(--kyoku-muted)' }}>
